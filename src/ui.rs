@@ -27,7 +27,7 @@ fn render_browse(frame: &mut Frame, state: &mut AppState) {
 
     render_path(frame, chunks[0], state);
     render_list(frame, chunks[1], state);
-    render_browse_help(frame, chunks[2]);
+    render_browse_help(frame, chunks[2], state);
 }
 
 fn render_path(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -109,11 +109,18 @@ fn render_list(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(list, area);
 }
 
-fn render_browse_help(frame: &mut Frame, area: Rect) {
-    let help = Line::from(Span::styled(
-        " \u{2191}\u{2193} Move  Enter Open  e Edit  q Quit",
-        Style::new().fg(Color::DarkGray),
-    ));
+fn render_browse_help(frame: &mut Frame, area: Rect, state: &AppState) {
+    let can_edit = state
+        .selected_entry()
+        .is_some_and(|e| !e.is_dir);
+
+    let help = if can_edit {
+        " \u{2191}\u{2193} Move  Enter Open  e Edit  q Quit"
+    } else {
+        " \u{2191}\u{2193} Move  Enter Open  q Quit"
+    };
+
+    let help = Line::from(Span::styled(help, Style::new().fg(Color::DarkGray)));
     frame.render_widget(help, area);
 }
 

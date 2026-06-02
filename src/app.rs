@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crossterm::execute;
 use crossterm::terminal::{
-    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -127,11 +127,10 @@ fn edit_file(
     let result = editor::open_file(&editor, filepath);
 
     enable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        EnterAlternateScreen,
-        Clear(ClearType::All)
-    )?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    *terminal = Terminal::new(backend)?;
 
     if let Err(e) = result {
         state.error_message = Some(format!("Editor error: {}", e));
