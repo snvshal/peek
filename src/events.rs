@@ -1,6 +1,8 @@
 use crossterm::event::{self, Event, KeyCode};
 use std::time::Duration;
 
+use crate::state::{Mode, SearchMode};
+
 pub enum Action {
     Up,
     Down,
@@ -9,25 +11,60 @@ pub enum Action {
     Edit,
     Quit,
     Back,
+    Cancel,
+    Char(char),
+    ActivateSearch,
+    RepoSearch,
     None,
 }
 
-pub fn poll_action(timeout: Duration) -> std::io::Result<Action> {
+pub fn poll_action(
+    timeout: Duration,
+    mode: Mode,
+    search_mode: SearchMode,
+) -> std::io::Result<Action> {
     if !event::poll(timeout)? {
         return Ok(Action::None);
     }
 
     match event::read()? {
-        Event::Key(key) => match key.code {
-            KeyCode::Up | KeyCode::Char('k') => Ok(Action::Up),
-            KeyCode::Down | KeyCode::Char('j') => Ok(Action::Down),
-            KeyCode::Enter | KeyCode::Char('l') => Ok(Action::Open),
-            KeyCode::Backspace | KeyCode::Char('h') => Ok(Action::ParentDir),
-            KeyCode::Char('e') => Ok(Action::Edit),
-            KeyCode::Char('q') => Ok(Action::Quit),
-            KeyCode::Esc => Ok(Action::Back),
-            _ => Ok(Action::None),
-        },
+        Event::Key(key) => {
+            if search_mode != SearchMode::Off {
+                return match key.code {
+                    KeyCode::Char(c) => Ok(Action::Char(c)),
+                    KeyCode::Backspace => Ok(Action::Back),
+                    KeyCode::Enter => Ok(Action::Open),
+                    KeyCode::Esc => Ok(Action::Cancel),
+                    KeyCode::Up => Ok(Action::Up),
+                    KeyCode::Down => Ok(Action::Down),
+                    _ => Ok(Action::None),
+                };
+            }
+
+            match mode {
+                Mode::View => match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => Ok(Action::Up),
+                    KeyCode::Down | KeyCode::Char('j') => Ok(Action::Down),
+                    KeyCode::Char('/') => Ok(Action::ActivateSearch),
+                    KeyCode::Char('e') => Ok(Action::Edit),
+                    KeyCode::Char('q') => Ok(Action::Quit),
+                    KeyCode::Esc => Ok(Action::Back),
+                    _ => Ok(Action::None),
+                },
+                Mode::Browse => match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => Ok(Action::Up),
+                    KeyCode::Down | KeyCode::Char('j') => Ok(Action::Down),
+                    KeyCode::Enter | KeyCode::Char('l') => Ok(Action::Open),
+                    KeyCode::Char('b') => Ok(Action::ParentDir),
+                    KeyCode::Char('e') => Ok(Action::Edit),
+                    KeyCode::Char('q') => Ok(Action::Quit),
+                    KeyCode::Esc => Ok(Action::Back),
+                    KeyCode::Char('f') => Ok(Action::ActivateSearch),
+                    KeyCode::Char('/') => Ok(Action::RepoSearch),
+                    _ => Ok(Action::None),
+                },
+            }
+        }
         Event::Resize(_, _) => Ok(Action::None),
         _ => Ok(Action::None),
     }

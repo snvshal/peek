@@ -1,5 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use crossterm::execute;
@@ -11,7 +12,7 @@ use ratatui::backend::CrosstermBackend;
 
 use crate::editor;
 use crate::events::{self, Action};
-use crate::state::{AppState, Mode};
+use crate::state::{AppState, Mode, SearchMode, SearchResult};
 use crate::ui;
 use crate::viewer;
 
@@ -23,7 +24,9 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<
     loop {
         terminal.draw(|frame| ui::render(frame, &mut state))?;
 
-        match events::poll_action(Duration::from_millis(50))? {
+        let action = events::poll_action(Duration::from_millis(50), state.mode, state.search_mode)?;
+
+        match action {
             Action::Quit => {
                 if state.mode == Mode::View {
                     state.mode = Mode::Browse;
@@ -32,38 +35,169 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<
                 }
             }
             Action::Back => {
-                if state.mode == Mode::View {
+                if state.search_mode != SearchMode::Off {
+                    if state.search_query.is_empty() {
+                        state.cancel_search();
+                    } else {
+                        state.search_query.pop();
+                        match state.search_mode {
+                            SearchMode::FileName => {
+                                if !state.search_query.is_empty() {
+                                    let results =
+                                        run_file_search(&state.search_query, &state.current_path);
+                                    state.populate_search_results(results);
+                                } else {
+                                    state.populate_search_results(Vec::new());
+                                }
+                            }
+                            SearchMode::RepoContent => {
+                                if !state.search_query.is_empty() {
+                                    let results = run_content_search(
+                                        &state.search_query,
+                                        &state.current_path,
+                                    );
+                                    state.populate_search_results(results);
+                                } else {
+                                    state.populate_search_results(Vec::new());
+                                }
+                            }
+                            SearchMode::InFile => state.update_infile_search(),
+                            _ => {}
+                        }
+                    }
+                } else if state.mode == Mode::View {
                     state.mode = Mode::Browse;
                 }
             }
-            Action::Up => match state.mode {
-                Mode::Browse => state.up(),
-                Mode::View => state.view_scroll_up(),
+            Action::Cancel => {
+                if state.search_mode != SearchMode::Off {
+                    state.cancel_search();
+                } else if state.mode == Mode::View {
+                    state.mode = Mode::Browse;
+                }
+            }
+            Action::Up => {
+                if state.search_mode == SearchMode::FileName
+                    || state.search_mode == SearchMode::RepoContent
+                {
+                    state.search_up();
+                } else if state.search_mode == SearchMode::InFile {
+                    state.prev_infile_match();
+                } else {
+                    match state.mode {
+                        Mode::Browse => state.up(),
+                        Mode::View => state.view_scroll_up(),
+                    }
+                }
+            }
+            Action::Down => {
+                if state.search_mode == SearchMode::FileName
+                    || state.search_mode == SearchMode::RepoContent
+                {
+                    state.search_down();
+                } else if state.search_mode == SearchMode::InFile {
+                    state.next_infile_match();
+                } else {
+                    match state.mode {
+                        Mode::Browse => state.down(),
+                        Mode::View => state.view_scroll_down(),
+                    }
+                }
+            }
+            Action::Open => match state.search_mode {
+                SearchMode::FileName => {
+                    if let Some(result) = state.search_result_entry().cloned() {
+                        state.cancel_search();
+                        open_entry(&mut state, result.path)?;
+                    }
+                }
+                SearchMode::RepoContent => {
+                    if let Some(result) = state.search_result_entry().cloned() {
+                        let query = state.search_query.clone();
+                        let target_line = result.line;
+                        state.cancel_search();
+                        open_entry(&mut state, result.path)?;
+                        state.search_mode = SearchMode::InFile;
+                        state.search_query = query;
+                        state.update_infile_search();
+                        state.view_scroll = target_line.saturating_sub(5);
+                    }
+                }
+                SearchMode::InFile => {}
+                SearchMode::Off => {
+                    if state.mode == Mode::Browse {
+                        handle_open(&mut state)?;
+                    }
+                }
             },
-            Action::Down => match state.mode {
-                Mode::Browse => state.down(),
-                Mode::View => state.view_scroll_down(),
+            Action::Char(c) => {
+                if state.search_mode != SearchMode::Off {
+                    state.search_query.push(c);
+                    match state.search_mode {
+                        SearchMode::FileName => {
+                            let results = run_file_search(&state.search_query, &state.current_path);
+                            state.populate_search_results(results);
+                        }
+                        SearchMode::RepoContent => {
+                            let results =
+                                run_content_search(&state.search_query, &state.current_path);
+                            state.populate_search_results(results);
+                        }
+                        SearchMode::InFile => state.update_infile_search(),
+                        _ => {}
+                    }
+                }
+            }
+            Action::ActivateSearch => match state.mode {
+                Mode::Browse => state.enter_file_search(),
+                Mode::View => state.enter_infile_search(),
             },
-            Action::Open => {
+            Action::RepoSearch => {
                 if state.mode == Mode::Browse {
-                    handle_open(&mut state)?;
+                    state.enter_content_search();
                 }
             }
             Action::ParentDir => {
-                if state.mode == Mode::Browse {
+                if state.mode == Mode::Browse && state.search_mode == SearchMode::Off {
                     state.go_to_parent();
                 }
             }
             Action::Edit => {
-                handle_edit(&mut state, terminal)?;
-                if state.mode == Mode::View {
-                    state.mode = Mode::Browse;
+                if state.search_mode == SearchMode::Off {
+                    handle_edit(&mut state, terminal)?;
+                    if state.mode == Mode::View {
+                        state.mode = Mode::Browse;
+                    }
                 }
             }
             Action::None => {}
         }
     }
 
+    Ok(())
+}
+
+fn open_entry(state: &mut AppState, filepath: PathBuf) -> io::Result<()> {
+    if filepath.is_dir() {
+        let name = filepath.file_name().unwrap().to_string_lossy().to_string();
+        state.enter_directory(&name);
+        return Ok(());
+    }
+    match viewer::load_file(&filepath) {
+        Ok(content) => {
+            state.mode = Mode::View;
+            state.view_content = content.content;
+            state.view_scroll = 0;
+            state.view_path = filepath;
+            state.view_is_binary = content.is_binary;
+            state.view_truncated = content.truncated;
+            state.view_line_count = content.line_count;
+            state.error_message = None;
+        }
+        Err(e) => {
+            state.error_message = Some(format!("Cannot read file: {}", e));
+        }
+    }
     Ok(())
 }
 
@@ -75,23 +209,77 @@ fn handle_open(state: &mut AppState) -> io::Result<()> {
         state.enter_directory(&entry.name);
     } else {
         let filepath = state.current_path.join(&entry.name);
-        match viewer::load_file(&filepath) {
-            Ok(content) => {
-                state.mode = Mode::View;
-                state.view_content = content.content;
-                state.view_scroll = 0;
-                state.view_path = filepath;
-                state.view_is_binary = content.is_binary;
-                state.view_truncated = content.truncated;
-                state.view_line_count = content.line_count;
-                state.error_message = None;
-            }
-            Err(e) => {
-                state.error_message = Some(format!("Cannot read file: {}", e));
-            }
-        }
+        open_entry(state, filepath)?;
     }
     Ok(())
+}
+
+fn run_file_search(query: &str, dir: &Path) -> Vec<SearchResult> {
+    for cmd in ["fd", "fdfind"] {
+        if let Ok(output) = Command::new(cmd)
+            .args(["-i", "--", query])
+            .current_dir(dir)
+            .output()
+        {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                return parse_file_output(&stdout, dir);
+            }
+            break;
+        }
+    }
+
+    Vec::new()
+}
+
+fn parse_file_output(output: &str, base_dir: &Path) -> Vec<SearchResult> {
+    output
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let rel = l.strip_prefix("./").unwrap_or(l);
+            SearchResult {
+                path: base_dir.join(rel),
+                line: 0,
+                content: rel.to_string(),
+            }
+        })
+        .collect()
+}
+
+fn run_content_search(query: &str, dir: &Path) -> Vec<SearchResult> {
+    if let Ok(output) = Command::new("rg")
+        .args(["--no-heading", "-n", "--smart-case", "--", query])
+        .current_dir(dir)
+        .output()
+    {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            return parse_search_output(&stdout, dir);
+        }
+    }
+
+    Vec::new()
+}
+
+fn parse_search_output(output: &str, base_dir: &Path) -> Vec<SearchResult> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.splitn(3, ':').collect();
+            if parts.len() < 3 {
+                return None;
+            }
+            let path = base_dir.join(parts[0]);
+            let line_num: usize = parts[1].parse().ok()?;
+            let content = parts[2].to_string();
+            Some(SearchResult {
+                path,
+                line: line_num,
+                content,
+            })
+        })
+        .collect()
 }
 
 fn handle_edit(

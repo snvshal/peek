@@ -1,12 +1,13 @@
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Rect},
+    layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
     widgets::{List, ListItem},
 };
 
-use crate::state::{AppState, Mode};
+use crate::state::{AppState, Mode, SearchMode};
+use unicode_width::UnicodeWidthStr;
 
 pub fn render(frame: &mut Frame, state: &mut AppState) {
     match state.mode {
@@ -23,11 +24,28 @@ fn render_browse(frame: &mut Frame, state: &mut AppState) {
     ])
     .split(frame.area());
 
-    state.ensure_visible(chunks[1].height as usize);
+    if state.search_mode == SearchMode::Off {
+        state.ensure_visible(chunks[1].height as usize);
+        render_path(frame, chunks[0], state);
+        render_list(frame, chunks[1], state);
+        render_browse_help(frame, chunks[2], state);
+    } else {
+        state.ensure_search_visible(chunks[1].height as usize);
+        render_search_header(frame, chunks[0], state);
+        render_search_list(frame, chunks[1], state);
+        render_search_help(frame, chunks[2], state);
 
-    render_path(frame, chunks[0], state);
-    render_list(frame, chunks[1], state);
-    render_browse_help(frame, chunks[2], state);
+        let prefix_len = match state.search_mode {
+            SearchMode::FileName => "File: ".len(),
+            SearchMode::RepoContent => "Search: ".len(),
+            _ => 0,
+        };
+        let cursor_x = chunks[0].x + prefix_len as u16 + state.search_query.width() as u16;
+        frame.set_cursor_position(Position {
+            x: cursor_x,
+            y: chunks[0].y,
+        });
+    }
 }
 
 fn render_path(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -111,13 +129,115 @@ fn render_list(frame: &mut Frame, area: Rect, state: &AppState) {
 
 fn render_browse_help(frame: &mut Frame, area: Rect, state: &AppState) {
     let can_edit = state.selected_entry().is_some_and(|e| !e.is_dir);
+    let at_root = state.current_path == state.root_path;
 
-    let help = if can_edit {
-        " \u{2191}\u{2193} Move  Enter Open  h/Bksp Back  e Edit  q Quit"
-    } else {
-        " \u{2191}\u{2193} Move  Enter Open  h/Bksp Back  q Quit"
+    let help = match (can_edit, at_root) {
+        (true, true) => {
+            " \u{2191}\u{2193} Move  Enter Open  e Edit  f Find File  / Find Text  q Quit"
+        }
+        (true, false) => {
+            " \u{2191}\u{2193} Move  Enter Open  b Parent  e Edit  f Find File  / Find Text  q Quit"
+        }
+        (false, true) => " \u{2191}\u{2193} Move  Enter Open  f Find File  / Find Text  q Quit",
+        (false, false) => {
+            " \u{2191}\u{2193} Move  Enter Open  b Parent  f Find File  / Find Text  q Quit"
+        }
     };
 
+    let help = Line::from(Span::styled(help, Style::new().fg(Color::DarkGray)));
+    frame.render_widget(help, area);
+}
+
+fn render_search_header(frame: &mut Frame, area: Rect, state: &AppState) {
+    let (label, count_str) = match state.search_mode {
+        SearchMode::FileName => {
+            let n = state.search_results.len();
+            (
+                "File",
+                if n > 0 {
+                    format!(" ({} results)", n)
+                } else {
+                    String::new()
+                },
+            )
+        }
+        SearchMode::RepoContent => {
+            let n = state.search_results.len();
+            if n > 0 {
+                ("Search", format!(" ({} results)", n))
+            } else {
+                ("Search", String::new())
+            }
+        }
+        _ => ("", String::new()),
+    };
+    let text = format!("{}: {}{}", label, state.search_query, count_str);
+    let style = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    frame.render_widget(Line::from(Span::styled(text, style)), area);
+}
+
+fn render_search_list(frame: &mut Frame, area: Rect, state: &AppState) {
+    if state.search_results.is_empty() {
+        let msg = if state.search_query.is_empty() {
+            Line::from(Span::styled(
+                " Type to search",
+                Style::new().fg(Color::DarkGray),
+            ))
+        } else {
+            Line::from(Span::styled(
+                " No matches",
+                Style::new().fg(Color::DarkGray),
+            ))
+        };
+        frame.render_widget(msg, area);
+        return;
+    }
+
+    let visible_height = area.height as usize;
+    let items: Vec<ListItem> = state
+        .search_results
+        .iter()
+        .enumerate()
+        .skip(state.search_scroll)
+        .take(visible_height)
+        .map(|(i, result)| {
+            let style = if i == state.search_selected {
+                Style::new()
+                    .fg(Color::Black)
+                    .bg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(Color::Reset)
+            };
+            let prefix = if i == state.search_selected { ">" } else { " " };
+            let display = match state.search_mode {
+                SearchMode::RepoContent => {
+                    let path_str = result
+                        .path
+                        .strip_prefix(&state.current_path)
+                        .unwrap_or(&result.path)
+                        .to_string_lossy();
+                    format!(
+                        " {} {}:{}:{}",
+                        prefix, path_str, result.line, result.content
+                    )
+                }
+                _ => format!(" {} {}", prefix, result.content),
+            };
+            ListItem::new(Line::from(Span::styled(display, style)))
+        })
+        .collect();
+
+    let list = List::new(items);
+    frame.render_widget(list, area);
+}
+
+fn render_search_help(frame: &mut Frame, area: Rect, state: &AppState) {
+    let help = if state.search_results.is_empty() {
+        " Type to search  Esc Cancel"
+    } else {
+        " \u{2191}\u{2193} Navigate  Enter Open  Esc Cancel"
+    };
     let help = Line::from(Span::styled(help, Style::new().fg(Color::DarkGray)));
     frame.render_widget(help, area);
 }
@@ -132,13 +252,81 @@ fn render_view(frame: &mut Frame, state: &AppState) {
 
     render_view_header(frame, chunks[0], state);
     render_view_content(frame, chunks[1], state);
-    render_view_help(frame, chunks[2]);
+    render_view_help(frame, chunks[2], state);
 }
 
 fn render_view_header(frame: &mut Frame, area: Rect, state: &AppState) {
     let path_str = state.view_path.to_string_lossy().to_string();
-    let header = Line::from(Span::styled(path_str, Style::new().fg(Color::Cyan).bold()));
-    frame.render_widget(header, area);
+
+    if state.search_mode == SearchMode::InFile {
+        let total = state.search_match_lines.len();
+        let current = if total > 0 {
+            state.search_current_match + 1
+        } else {
+            0
+        };
+        let count_str = if total > 0 {
+            format!(" ({}/{})", current, total)
+        } else {
+            String::new()
+        };
+        let text = format!("  Find: {}{}", state.search_query, count_str);
+        let line = Line::from(vec![
+            Span::styled(&path_str, Style::new().fg(Color::Cyan).bold()),
+            Span::styled(text, Style::new().fg(Color::Yellow).bold()),
+        ]);
+        frame.render_widget(line, area);
+
+        let cursor_x = area.x
+            + path_str.width() as u16
+            + "  Find: ".len() as u16
+            + state.search_query.width() as u16;
+        frame.set_cursor_position(Position {
+            x: cursor_x,
+            y: area.y,
+        });
+    } else {
+        let header = Line::from(Span::styled(path_str, Style::new().fg(Color::Cyan).bold()));
+        frame.render_widget(header, area);
+    }
+}
+
+fn highlight_text<'a>(text: &'a str, query: &str) -> Vec<Span<'a>> {
+    if query.is_empty() {
+        return vec![Span::raw(text)];
+    }
+    let lower_query: Vec<char> = query.to_lowercase().chars().collect();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut spans = Vec::new();
+    let mut pos = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        if i + lower_query.len() <= chars.len()
+            && chars[i..i + lower_query.len()]
+                .iter()
+                .zip(&lower_query)
+                .all(|(&(_, c), &q)| c.to_lowercase().next() == Some(q))
+        {
+            let abs_start = chars[i].0;
+            let last = chars[i + lower_query.len() - 1];
+            let abs_end = last.0 + last.1.len_utf8();
+            if abs_start > pos {
+                spans.push(Span::raw(&text[pos..abs_start]));
+            }
+            spans.push(Span::styled(
+                &text[abs_start..abs_end],
+                Style::new().bg(Color::Yellow).fg(Color::Black),
+            ));
+            pos = abs_end;
+            i += lower_query.len();
+            continue;
+        }
+        i += 1;
+    }
+    if pos < text.len() {
+        spans.push(Span::raw(&text[pos..]));
+    }
+    spans
 }
 
 fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -164,7 +352,11 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
         let display = if line.is_empty() { " " } else { line };
 
         if content_width == 0 || display.len() <= content_width {
-            visual_lines.push(VisualLine { line_number: num, text: display, show_number: true });
+            visual_lines.push(VisualLine {
+                line_number: num,
+                text: display,
+                show_number: true,
+            });
         } else {
             let mut remaining = display;
             let mut first = true;
@@ -195,6 +387,9 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
         0
     };
 
+    let should_highlight =
+        state.search_mode == SearchMode::InFile && !state.search_query.is_empty();
+
     let items: Vec<ListItem> = visual_lines
         .into_iter()
         .skip(clamped_scroll)
@@ -205,10 +400,13 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
             } else {
                 format!("{:>w$}│ ", "", w = line_width)
             };
-            ListItem::new(Line::from(vec![
-                Span::styled(prefix, Style::new().fg(Color::DarkGray)),
-                Span::raw(vl.text),
-            ]))
+            let mut spans = vec![Span::styled(prefix, Style::new().fg(Color::DarkGray))];
+            if should_highlight {
+                spans.extend(highlight_text(vl.text, &state.search_query));
+            } else {
+                spans.push(Span::raw(vl.text));
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect();
 
@@ -232,10 +430,12 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
     }
 }
 
-fn render_view_help(frame: &mut Frame, area: Rect) {
-    let help = Line::from(Span::styled(
-        " \u{2191}\u{2193} Scroll  q Back  e Edit",
-        Style::new().fg(Color::DarkGray),
-    ));
+fn render_view_help(frame: &mut Frame, area: Rect, state: &AppState) {
+    let help = if state.search_mode == SearchMode::InFile {
+        " \u{2191}\u{2193} Matches  Esc Cancel"
+    } else {
+        " \u{2191}\u{2193} Scroll  q Exit  e Edit  / Search"
+    };
+    let help = Line::from(Span::styled(help, Style::new().fg(Color::DarkGray)));
     frame.render_widget(help, area);
 }

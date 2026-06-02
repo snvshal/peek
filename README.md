@@ -1,20 +1,24 @@
 # peek
 
-Minimal, fast terminal file explorer — navigate directories and view files inline. Delegates editing to `$EDITOR`.
+Minimal, fast terminal file explorer — navigate directories and view files inline with live search (file name and text content). Delegates editing to `$EDITOR`.
 
 ```
-┌────────────────────────────────────┐
-│ ~/projects                         │
-├────────────────────────────────────┤
-│ > src/                             │
-│   Cargo.toml                       │
-│   README.md                        │
-├────────────────────────────────────┤
-│ ↑↓ Move  Enter Open  e Edit  q Quit│
-└────────────────────────────────────┘
+┌──────────────────────────────────────┐
+│ ~/projects                           │
+├──────────────────────────────────────┤
+│ > src/                               │
+│   Cargo.toml                         │
+│   README.md                          │
+├──────────────────────────────────────┤
+│ ↑↓ Move  Enter Open  b Parent  e Edit│
+│ f Find File  / Find Text  q Quit     │
+└──────────────────────────────────────┘
 ```
 
 ## Install
+
+Requires [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) and
+[fd](https://github.com/sharkdp/fd) (`fd`/`fdfind`) for search.
 
 ```bash
 cargo install peek
@@ -30,16 +34,29 @@ cargo build --release
 
 ## Keys
 
-| Key             | Browse mode            | Viewer mode      |
-| --------------- | ---------------------- | ---------------- |
-| `↑`/`↓` `j`/`k` | Move selection         | Scroll content   |
-| `Enter` `l`     | Open dir / view file   | —                |
-| `Backspace` `h` | Parent dir             | —                |
-| `e`             | Edit file in `$EDITOR` | Edit viewed file |
-| `q`             | Quit                   | Go back          |
-| `Esc`           | —                      | Go back          |
+| Key             | Browse mode                | Viewer mode            |
+| --------------- | -------------------------- | ---------------------- |
+| `↑`/`↓` `j`/`k` | Move selection             | Scroll / cycle matches |
+| `Enter` `l`     | Open dir / view file       | —                      |
+| `b`             | Parent dir (not at root)   | —                      |
+| `e`             | Edit file in `$EDITOR`     | Edit viewed file       |
+| `q`             | Quit                       | Exit viewer            |
+| `Esc`           | Cancel search              | Exit viewer            |
+| `f`             | File name search (live)    | —                      |
+| `/`             | Text content search (live) | In-file search (live)  |
 
-Enter on a file shows its content inline (up to 100 KB, binary-safe).
+## Search
+
+- **File name search** (`f` in browse): live results via `fd`, respects `.gitignore`.
+- **Repo text search** (`/` in browse): live results via `rg`, respects `.gitignore`.
+- **In-file search** (`/` in viewer): live substring match, `↑`/`↓` cycle results, highlighted in yellow.
+- Press `Enter` on a repo text search result to open the file at the matching line with the query pre-filled.
+
+## Viewer
+
+- Inline file viewer with line numbers and long-line wrapping.
+- Truncates at 100 KB. Binary files detected and flagged.
+- Continuation lines show blank padding instead of repeating the line number.
 
 ## Philosophy
 
