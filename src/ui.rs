@@ -110,14 +110,12 @@ fn render_list(frame: &mut Frame, area: Rect, state: &AppState) {
 }
 
 fn render_browse_help(frame: &mut Frame, area: Rect, state: &AppState) {
-    let can_edit = state
-        .selected_entry()
-        .is_some_and(|e| !e.is_dir);
+    let can_edit = state.selected_entry().is_some_and(|e| !e.is_dir);
 
     let help = if can_edit {
-        " \u{2191}\u{2193} Move  Enter Open  e Edit  q Quit"
+        " \u{2191}\u{2193} Move  Enter Open  h/Bksp Back  e Edit  q Quit"
     } else {
-        " \u{2191}\u{2193} Move  Enter Open  q Quit"
+        " \u{2191}\u{2193} Move  Enter Open  h/Bksp Back  q Quit"
     };
 
     let help = Line::from(Span::styled(help, Style::new().fg(Color::DarkGray)));
