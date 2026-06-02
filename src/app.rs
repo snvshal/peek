@@ -120,11 +120,15 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<
                 SearchMode::RepoContent => {
                     if let Some(result) = state.search_result_entry().cloned() {
                         let query = state.search_query.clone();
+                        let cs = state.case_sensitive;
+                        let ww = state.whole_word;
                         let target_line = result.line;
                         state.cancel_search();
                         open_entry(&mut state, result.path)?;
                         state.search_mode = SearchMode::InFile;
                         state.search_query = query;
+                        state.case_sensitive = cs;
+                        state.whole_word = ww;
                         state.update_infile_search();
                         state.view_scroll = target_line.saturating_sub(5);
                     }
@@ -189,8 +193,12 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<
                 state.toggle_case_sensitive();
                 match state.search_mode {
                     SearchMode::FileName => {
-                        let results =
-                            run_file_search(&state.search_query, &state.current_path, state.case_sensitive, state.whole_word);
+                        let results = run_file_search(
+                            &state.search_query,
+                            &state.current_path,
+                            state.case_sensitive,
+                            state.whole_word,
+                        );
                         state.populate_search_results(results);
                     }
                     SearchMode::RepoContent => {
@@ -210,8 +218,12 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<
                 state.toggle_whole_word();
                 match state.search_mode {
                     SearchMode::FileName => {
-                        let results =
-                            run_file_search(&state.search_query, &state.current_path, state.case_sensitive, state.whole_word);
+                        let results = run_file_search(
+                            &state.search_query,
+                            &state.current_path,
+                            state.case_sensitive,
+                            state.whole_word,
+                        );
                         state.populate_search_results(results);
                     }
                     SearchMode::RepoContent => {
@@ -271,7 +283,12 @@ fn handle_open(state: &mut AppState) -> io::Result<()> {
     Ok(())
 }
 
-fn run_file_search(query: &str, dir: &Path, case_sensitive: bool, whole_word: bool) -> Vec<SearchResult> {
+fn run_file_search(
+    query: &str,
+    dir: &Path,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Vec<SearchResult> {
     for cmd in ["fd", "fdfind"] {
         let mut args: Vec<String> = Vec::new();
         if !case_sensitive {
@@ -279,11 +296,7 @@ fn run_file_search(query: &str, dir: &Path, case_sensitive: bool, whole_word: bo
         }
         args.push("--".to_string());
         args.push(query.to_string());
-        if let Ok(output) = Command::new(cmd)
-            .args(&args)
-            .current_dir(dir)
-            .output()
-        {
+        if let Ok(output) = Command::new(cmd).args(&args).current_dir(dir).output() {
             if output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let results = parse_file_output(&stdout, dir);
@@ -330,7 +343,12 @@ fn parse_file_output(output: &str, base_dir: &Path) -> Vec<SearchResult> {
         .collect()
 }
 
-fn run_content_search(query: &str, dir: &Path, case_sensitive: bool, whole_word: bool) -> Vec<SearchResult> {
+fn run_content_search(
+    query: &str,
+    dir: &Path,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Vec<SearchResult> {
     let mut args: Vec<String> = vec!["--no-heading".to_string(), "-n".to_string()];
     if case_sensitive {
         args.push("--case-sensitive".to_string());
@@ -355,18 +373,46 @@ fn parse_search_output(output: &str, base_dir: &Path) -> Vec<SearchResult> {
     output
         .lines()
         .filter_map(|line| {
-            let parts: Vec<&str> = line.splitn(3, ':').collect();
-            if parts.len() < 3 {
+            if line.is_empty() {
                 return None;
             }
-            let path = base_dir.join(parts[0]);
-            let line_num: usize = parts[1].parse().ok()?;
-            let content = parts[2].to_string();
-            Some(SearchResult {
-                path,
-                line: line_num,
-                content,
-            })
+            let bytes = line.as_bytes();
+            let colon_positions: Vec<usize> = bytes
+                .iter()
+                .enumerate()
+                .filter(|&(_, &b)| b == b':')
+                .map(|(i, _)| i)
+                .collect();
+            if colon_positions.len() < 2 {
+                return None;
+            }
+            // Fast path: assume first colon pair is path:line
+            let first_num_end = colon_positions[1];
+            if let Ok(line_num) = line[colon_positions[0] + 1..first_num_end].parse::<usize>() {
+                let path = base_dir.join(&line[..colon_positions[0]]);
+                let content = line[colon_positions[1] + 1..].to_string();
+                return Some(SearchResult {
+                    path,
+                    line: line_num,
+                    content,
+                });
+            }
+            // Fallback: path contains colons (Windows drive or colons in filename).
+            // Find the first :NUMBER: pair that works as a line number.
+            for i in 1..colon_positions.len() - 1 {
+                let num_start = colon_positions[i] + 1;
+                let num_end = colon_positions[i + 1];
+                if let Ok(line_num) = line[num_start..num_end].parse::<usize>() {
+                    let path = base_dir.join(&line[..colon_positions[i]]);
+                    let content = line[colon_positions[i + 1] + 1..].to_string();
+                    return Some(SearchResult {
+                        path,
+                        line: line_num,
+                        content,
+                    });
+                }
+            }
+            None
         })
         .collect()
 }
@@ -419,10 +465,10 @@ fn edit_file(
 
 fn is_whole_word(text: &str, query: &str) -> bool {
     text.find(query).is_some_and(|pos| {
-        let before_ok = pos == 0 || !text.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let is_word = |&b: &u8| b.is_ascii_alphanumeric() || b == b'_';
+        let before_ok = pos == 0 || !is_word(&text.as_bytes()[pos - 1]);
         let after_byte = pos + query.len();
-        let after_ok = after_byte >= text.len()
-            || !text.as_bytes()[after_byte].is_ascii_alphanumeric();
+        let after_ok = after_byte >= text.len() || !is_word(&text.as_bytes()[after_byte]);
         before_ok && after_ok
     })
 }

@@ -34,18 +34,18 @@ cargo build --release
 
 ## Keys
 
-| Key             | Browse mode                | Viewer mode            |
-| --------------- | -------------------------- | ---------------------- |
-| `↑`/`↓` `j`/`k` | Move selection             | Scroll / cycle matches |
-| `Enter` `l`     | Open dir / view file       | —                      |
-| `b`             | Parent dir (not at root)   | —                      |
-| `e`             | Edit file in `$EDITOR`     | Edit viewed file       |
-| `q`             | Quit                       | Exit viewer            |
-| `Esc`           | Cancel search              | Exit viewer            |
-| `f`             | File name search (live)    | —                         |
-| `/`             | Text content search (live) | In-file search (live)     |
-| `Alt+c`         | Toggle case sensitivity    | Toggle case sensitivity   |
-| `Alt+w`         | Toggle whole word          | Toggle whole word         |
+| Key             | Browse mode                | Viewer mode             |
+| --------------- | -------------------------- | ----------------------- |
+| `↑`/`↓` `j`/`k` | Move selection             | Scroll / cycle matches  |
+| `Enter` `l`     | Open dir / view file       | —                       |
+| `b`             | Parent dir (not at root)   | —                       |
+| `e`             | Edit file in `$EDITOR`     | Edit viewed file        |
+| `q`             | Quit                       | Exit viewer             |
+| `Esc`           | Cancel search              | Exit viewer             |
+| `f`             | File name search (live)    | —                       |
+| `/`             | Text content search (live) | In-file search (live)   |
+| `Alt+c`         | Toggle case sensitivity    | Toggle case sensitivity |
+| `Alt+w`         | Toggle whole word          | Toggle whole word       |
 
 ## Search
 

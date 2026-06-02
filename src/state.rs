@@ -239,12 +239,15 @@ impl AppState {
             } else {
                 line.to_lowercase().chars().collect()
             };
-            if let Some(pos) = haystack_chars.windows(query_chars.len()).position(|w| w == query_chars) {
+            if let Some(pos) = haystack_chars
+                .windows(query_chars.len())
+                .position(|w| w == query_chars)
+            {
                 if self.whole_word {
-                    let before_ok = pos == 0
-                        || !haystack_chars[pos - 1].is_alphanumeric();
+                    let is_word = |&c: &char| c.is_alphanumeric() || c == '_';
+                    let before_ok = pos == 0 || !is_word(&haystack_chars[pos - 1]);
                     let after_ok = pos + query_chars.len() >= haystack_chars.len()
-                        || !haystack_chars[pos + query_chars.len()].is_alphanumeric();
+                        || !is_word(&haystack_chars[pos + query_chars.len()]);
                     if before_ok && after_ok {
                         self.search_match_lines.push(i);
                     }

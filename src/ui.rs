@@ -180,13 +180,14 @@ fn render_search_header(frame: &mut Frame, area: Rect, state: &AppState) {
         Span::styled(" [", inactive),
         Span::styled(
             "Aa",
-            if state.case_sensitive { active } else { inactive },
+            if state.case_sensitive {
+                active
+            } else {
+                inactive
+            },
         ),
         Span::styled("] [", inactive),
-        Span::styled(
-            "Ww",
-            if state.whole_word { active } else { inactive },
-        ),
+        Span::styled("Ww", if state.whole_word { active } else { inactive }),
         Span::styled("]", inactive),
     ]);
     frame.render_widget(line, area);
@@ -291,17 +292,21 @@ fn render_view_header(frame: &mut Frame, area: Rect, state: &AppState) {
         let inactive = Style::new().fg(Color::DarkGray);
         let line = Line::from(vec![
             Span::styled(&path_str, Style::new().fg(Color::Cyan).bold()),
-            Span::styled(text, Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                text,
+                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(" [", inactive),
             Span::styled(
                 "Aa",
-                if state.case_sensitive { active } else { inactive },
+                if state.case_sensitive {
+                    active
+                } else {
+                    inactive
+                },
             ),
             Span::styled("] [", inactive),
-            Span::styled(
-                "Ww",
-                if state.whole_word { active } else { inactive },
-            ),
+            Span::styled("Ww", if state.whole_word { active } else { inactive }),
             Span::styled("]", inactive),
         ]);
         frame.render_widget(line, area);
@@ -320,7 +325,12 @@ fn render_view_header(frame: &mut Frame, area: Rect, state: &AppState) {
     }
 }
 
-fn highlight_text<'a>(text: &'a str, query: &str, case_sensitive: bool, whole_word: bool) -> Vec<Span<'a>> {
+fn highlight_text<'a>(
+    text: &'a str,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Vec<Span<'a>> {
     if query.is_empty() {
         return vec![Span::raw(text)];
     }
@@ -339,13 +349,18 @@ fn highlight_text<'a>(text: &'a str, query: &str, case_sensitive: bool, whole_wo
                 .iter()
                 .zip(&query_chars)
                 .all(|(&(_, c), &q)| {
-                    if case_sensitive { c == q } else { c.to_lowercase().next() == Some(q) }
+                    if case_sensitive {
+                        c == q
+                    } else {
+                        c.to_lowercase().next() == Some(q)
+                    }
                 })
         {
             if whole_word {
-                let before_ok = i == 0 || !chars[i - 1].1.is_alphanumeric();
+                let is_word = |&c: &char| c.is_alphanumeric() || c == '_';
+                let before_ok = i == 0 || !is_word(&chars[i - 1].1);
                 let after_ok = i + query_chars.len() >= chars.len()
-                    || !chars[i + query_chars.len()].1.is_alphanumeric();
+                    || !is_word(&chars[i + query_chars.len()].1);
                 if !before_ok || !after_ok {
                     i += 1;
                     continue;
@@ -446,7 +461,12 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
             };
             let mut spans = vec![Span::styled(prefix, Style::new().fg(Color::DarkGray))];
             if should_highlight {
-                spans.extend(highlight_text(vl.text, &state.search_query, state.case_sensitive, state.whole_word));
+                spans.extend(highlight_text(
+                    vl.text,
+                    &state.search_query,
+                    state.case_sensitive,
+                    state.whole_word,
+                ));
             } else {
                 spans.push(Span::raw(vl.text));
             }
