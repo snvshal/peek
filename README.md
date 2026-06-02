@@ -22,13 +22,35 @@ Requires [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) and
 Navigation and file viewing work without them.
 
 ```bash
-cargo install peek
+curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/snvshal/peek/main/install.sh | sh
+```
+
+Or via cargo:
+
+```bash
+cargo install --git https://github.com/snvshal/peek.git
 ```
 
 Or from source:
 
 ```bash
-git clone <url> && cd peek
+git clone https://github.com/snvshal/peek.git
+cd peek
+cargo install --path .
+```
+
+Both install `peek` to `~/.cargo/bin/`. Then run:
+
+```
+peek                    # current directory
+peek ~/projects         # specific directory
+```
+
+### Build without installing
+
+```bash
+git clone https://github.com/snvshal/peek.git
+cd peek
 cargo build --release
 ./target/release/peek [directory]
 ```
