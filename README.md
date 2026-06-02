@@ -19,6 +19,7 @@ Minimal, fast terminal file explorer — navigate directories and view files inl
 
 Requires [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) and
 [fd](https://github.com/sharkdp/fd) (`fd`/`fdfind`) for search.
+Navigation and file viewing work without them.
 
 ```bash
 cargo install peek
@@ -29,7 +30,16 @@ Or from source:
 ```bash
 git clone <url> && cd peek
 cargo build --release
-./target/release/peek
+./target/release/peek [directory]
+```
+
+## Usage
+
+```
+peek                    # current directory
+peek ~/projects         # specific directory
+peek --help             # show help
+peek --version          # show version
 ```
 
 ## Keys

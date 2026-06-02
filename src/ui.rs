@@ -35,16 +35,18 @@ fn render_browse(frame: &mut Frame, state: &mut AppState) {
         render_search_list(frame, chunks[1], state);
         render_search_help(frame, chunks[2], state);
 
-        let prefix_len = match state.search_mode {
-            SearchMode::FileName => "File: ".len(),
-            SearchMode::RepoContent => "Search: ".len(),
-            _ => 0,
-        };
-        let cursor_x = chunks[0].x + prefix_len as u16 + state.search_query.width() as u16;
-        frame.set_cursor_position(Position {
-            x: cursor_x,
-            y: chunks[0].y,
-        });
+        if state.search_tool_error.is_none() {
+            let prefix_len = match state.search_mode {
+                SearchMode::FileName => "File: ".len(),
+                SearchMode::RepoContent => "Search: ".len(),
+                _ => 0,
+            };
+            let cursor_x = chunks[0].x + prefix_len as u16 + state.search_query.width() as u16;
+            frame.set_cursor_position(Position {
+                x: cursor_x,
+                y: chunks[0].y,
+            });
+        }
     }
 }
 
@@ -194,6 +196,14 @@ fn render_search_header(frame: &mut Frame, area: Rect, state: &AppState) {
 }
 
 fn render_search_list(frame: &mut Frame, area: Rect, state: &AppState) {
+    if let Some(err) = &state.search_tool_error {
+        let msg = Line::from(Span::styled(
+            format!(" {}", err),
+            Style::new().fg(Color::Red),
+        ));
+        frame.render_widget(msg, area);
+        return;
+    }
     if state.search_results.is_empty() {
         let msg = if state.search_query.is_empty() {
             Line::from(Span::styled(

@@ -16,8 +16,8 @@ use crate::state::{AppState, Mode, SearchMode, SearchResult};
 use crate::ui;
 use crate::viewer;
 
-pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
-    let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) -> io::Result<()> {
+    let current_dir = dir.to_path_buf();
     let mut state = AppState::new(current_dir);
     state.refresh()?;
 
@@ -360,11 +360,11 @@ fn run_content_search(
     }
     args.push("--".to_string());
     args.push(query.to_string());
-    if let Ok(output) = Command::new("rg").args(&args).current_dir(dir).output() {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            return parse_search_output(&stdout, dir);
-        }
+    if let Ok(output) = Command::new("rg").args(&args).current_dir(dir).output()
+        && output.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return parse_search_output(&stdout, dir);
     }
     Vec::new()
 }

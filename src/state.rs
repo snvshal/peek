@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mode {
@@ -52,6 +53,7 @@ pub struct AppState {
     pub search_current_match: usize,
     pub case_sensitive: bool,
     pub whole_word: bool,
+    pub search_tool_error: Option<String>,
 }
 
 impl AppState {
@@ -80,6 +82,7 @@ impl AppState {
             search_current_match: 0,
             case_sensitive: false,
             whole_word: false,
+            search_tool_error: None,
         }
     }
 
@@ -183,6 +186,7 @@ impl AppState {
         self.search_scroll = 0;
         self.case_sensitive = false;
         self.whole_word = false;
+        self.search_tool_error = Self::check_fd();
     }
 
     pub fn enter_content_search(&mut self) {
@@ -193,6 +197,7 @@ impl AppState {
         self.search_scroll = 0;
         self.case_sensitive = false;
         self.whole_word = false;
+        self.search_tool_error = Self::check_rg();
     }
 
     pub fn enter_infile_search(&mut self) {
@@ -214,6 +219,25 @@ impl AppState {
         self.search_current_match = 0;
         self.case_sensitive = false;
         self.whole_word = false;
+        self.search_tool_error = None;
+    }
+
+    fn check_fd() -> Option<String> {
+        if Command::new("fd").arg("--version").output().is_ok()
+            || Command::new("fdfind").arg("--version").output().is_ok()
+        {
+            None
+        } else {
+            Some("fd/fdfind not found — install fd for file search".to_string())
+        }
+    }
+
+    fn check_rg() -> Option<String> {
+        if Command::new("rg").arg("--version").output().is_ok() {
+            None
+        } else {
+            Some("rg not found — install ripgrep for text search".to_string())
+        }
     }
 
     pub fn populate_search_results(&mut self, results: Vec<SearchResult>) {
