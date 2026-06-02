@@ -1,0 +1,185 @@
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style, Stylize},
+    text::{Line, Span},
+    widgets::{List, ListItem},
+};
+
+use crate::state::{AppState, Mode};
+
+pub fn render(frame: &mut Frame, state: &mut AppState) {
+    match state.mode {
+        Mode::Browse => render_browse(frame, state),
+        Mode::View => render_view(frame, state),
+    }
+}
+
+fn render_browse(frame: &mut Frame, state: &mut AppState) {
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .split(frame.area());
+
+    state.ensure_visible(chunks[1].height as usize);
+
+    render_path(frame, chunks[0], state);
+    render_list(frame, chunks[1], state);
+    render_browse_help(frame, chunks[2]);
+}
+
+fn render_path(frame: &mut Frame, area: Rect, state: &AppState) {
+    let path_str = state.current_path.to_string_lossy().to_string();
+    let path = Line::from(Span::styled(path_str, Style::new().fg(Color::Cyan).bold()));
+    frame.render_widget(path, area);
+}
+
+fn render_list(frame: &mut Frame, area: Rect, state: &AppState) {
+    let visible_height = area.height as usize;
+
+    if let Some(err) = &state.error_message {
+        let err_line = Line::from(Span::styled(
+            format!(" Error: {}", err),
+            Style::new().fg(Color::Red),
+        ));
+        frame.render_widget(err_line, area);
+        return;
+    }
+
+    if state.entries.is_empty() {
+        let empty_line = Line::from(Span::styled(
+            " (empty directory)",
+            Style::new().fg(Color::DarkGray),
+        ));
+        frame.render_widget(empty_line, area);
+        return;
+    }
+
+    let iter = state
+        .entries
+        .iter()
+        .enumerate()
+        .skip(state.scroll_offset)
+        .take(visible_height);
+
+    let items: Vec<ListItem> = iter
+        .map(|(i, entry)| {
+            let suffix = if entry.is_symlink {
+                "@"
+            } else if entry.is_dir {
+                "/"
+            } else if entry.is_executable {
+                "*"
+            } else {
+                ""
+            };
+
+            let display_name = format!("{}{}", entry.name, suffix);
+
+            let style = if i == state.selected_index {
+                Style::new()
+                    .fg(Color::Black)
+                    .bg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                let color = if entry.is_dir {
+                    Color::Blue
+                } else if entry.is_symlink {
+                    Color::Cyan
+                } else if entry.is_executable {
+                    Color::Green
+                } else {
+                    Color::Reset
+                };
+                Style::new().fg(color)
+            };
+
+            let prefix = if i == state.selected_index { ">" } else { " " };
+
+            ListItem::new(Line::from(Span::styled(
+                format!(" {} {}", prefix, display_name),
+                style,
+            )))
+        })
+        .collect();
+
+    let list = List::new(items);
+    frame.render_widget(list, area);
+}
+
+fn render_browse_help(frame: &mut Frame, area: Rect) {
+    let help = Line::from(Span::styled(
+        " \u{2191}\u{2193} Move  Enter Open  e Edit  q Quit",
+        Style::new().fg(Color::DarkGray),
+    ));
+    frame.render_widget(help, area);
+}
+
+fn render_view(frame: &mut Frame, state: &AppState) {
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .split(frame.area());
+
+    render_view_header(frame, chunks[0], state);
+    render_view_content(frame, chunks[1], state);
+    render_view_help(frame, chunks[2]);
+}
+
+fn render_view_header(frame: &mut Frame, area: Rect, state: &AppState) {
+    let path_str = state.view_path.to_string_lossy().to_string();
+    let header = Line::from(Span::styled(path_str, Style::new().fg(Color::Cyan).bold()));
+    frame.render_widget(header, area);
+}
+
+fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
+    if state.view_is_binary {
+        let msg = Line::from(Span::styled(" (binary file)", Style::new().fg(Color::Red)));
+        frame.render_widget(msg, area);
+        return;
+    }
+
+    let visible_height = area.height as usize;
+
+    let lines: Vec<ListItem> = state
+        .view_content
+        .lines()
+        .skip(state.view_scroll)
+        .take(visible_height)
+        .map(|line| {
+            let display = if line.is_empty() { " " } else { line };
+            ListItem::new(Line::from(Span::raw(display)))
+        })
+        .collect();
+
+    let list = List::new(lines);
+    frame.render_widget(list, area);
+
+    if state.view_truncated {
+        let trunc = Line::from(Span::styled(
+            " (file truncated, showing first 100KB)",
+            Style::new().fg(Color::Yellow),
+        ));
+        frame.render_widget(
+            trunc,
+            Rect {
+                x: area.x,
+                y: area.y + area.height.saturating_sub(1),
+                width: area.width,
+                height: 1,
+            },
+        );
+    }
+}
+
+fn render_view_help(frame: &mut Frame, area: Rect) {
+    let help = Line::from(Span::styled(
+        " \u{2191}\u{2193} Scroll  q Back  e Edit",
+        Style::new().fg(Color::DarkGray),
+    ));
+    frame.render_widget(help, area);
+}
