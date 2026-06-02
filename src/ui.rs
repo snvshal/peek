@@ -172,8 +172,24 @@ fn render_search_header(frame: &mut Frame, area: Rect, state: &AppState) {
         _ => ("", String::new()),
     };
     let text = format!("{}: {}{}", label, state.search_query, count_str);
-    let style = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
-    frame.render_widget(Line::from(Span::styled(text, style)), area);
+    let query_style = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let active = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let inactive = Style::new().fg(Color::DarkGray);
+    let line = Line::from(vec![
+        Span::styled(text, query_style),
+        Span::styled(" [", inactive),
+        Span::styled(
+            "Aa",
+            if state.case_sensitive { active } else { inactive },
+        ),
+        Span::styled("] [", inactive),
+        Span::styled(
+            "Ww",
+            if state.whole_word { active } else { inactive },
+        ),
+        Span::styled("]", inactive),
+    ]);
+    frame.render_widget(line, area);
 }
 
 fn render_search_list(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -234,9 +250,9 @@ fn render_search_list(frame: &mut Frame, area: Rect, state: &AppState) {
 
 fn render_search_help(frame: &mut Frame, area: Rect, state: &AppState) {
     let help = if state.search_results.is_empty() {
-        " Type to search  Esc Cancel"
+        " Type to search  Alt+c Aa  Alt+w Ww  Esc Cancel"
     } else {
-        " \u{2191}\u{2193} Navigate  Enter Open  Esc Cancel"
+        " \u{2191}\u{2193} Navigate  Enter Open  Alt+c Aa  Alt+w Ww  Esc Cancel"
     };
     let help = Line::from(Span::styled(help, Style::new().fg(Color::DarkGray)));
     frame.render_widget(help, area);
@@ -271,9 +287,22 @@ fn render_view_header(frame: &mut Frame, area: Rect, state: &AppState) {
             String::new()
         };
         let text = format!("  Find: {}{}", state.search_query, count_str);
+        let active = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+        let inactive = Style::new().fg(Color::DarkGray);
         let line = Line::from(vec![
             Span::styled(&path_str, Style::new().fg(Color::Cyan).bold()),
-            Span::styled(text, Style::new().fg(Color::Yellow).bold()),
+            Span::styled(text, Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            Span::styled(" [", inactive),
+            Span::styled(
+                "Aa",
+                if state.case_sensitive { active } else { inactive },
+            ),
+            Span::styled("] [", inactive),
+            Span::styled(
+                "Ww",
+                if state.whole_word { active } else { inactive },
+            ),
+            Span::styled("]", inactive),
         ]);
         frame.render_widget(line, area);
 
@@ -291,24 +320,39 @@ fn render_view_header(frame: &mut Frame, area: Rect, state: &AppState) {
     }
 }
 
-fn highlight_text<'a>(text: &'a str, query: &str) -> Vec<Span<'a>> {
+fn highlight_text<'a>(text: &'a str, query: &str, case_sensitive: bool, whole_word: bool) -> Vec<Span<'a>> {
     if query.is_empty() {
         return vec![Span::raw(text)];
     }
-    let lower_query: Vec<char> = query.to_lowercase().chars().collect();
+    let query_chars: Vec<char> = if case_sensitive {
+        query.chars().collect()
+    } else {
+        query.to_lowercase().chars().collect()
+    };
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut spans = Vec::new();
     let mut pos = 0;
     let mut i = 0;
     while i < chars.len() {
-        if i + lower_query.len() <= chars.len()
-            && chars[i..i + lower_query.len()]
+        if i + query_chars.len() <= chars.len()
+            && chars[i..i + query_chars.len()]
                 .iter()
-                .zip(&lower_query)
-                .all(|(&(_, c), &q)| c.to_lowercase().next() == Some(q))
+                .zip(&query_chars)
+                .all(|(&(_, c), &q)| {
+                    if case_sensitive { c == q } else { c.to_lowercase().next() == Some(q) }
+                })
         {
+            if whole_word {
+                let before_ok = i == 0 || !chars[i - 1].1.is_alphanumeric();
+                let after_ok = i + query_chars.len() >= chars.len()
+                    || !chars[i + query_chars.len()].1.is_alphanumeric();
+                if !before_ok || !after_ok {
+                    i += 1;
+                    continue;
+                }
+            }
             let abs_start = chars[i].0;
-            let last = chars[i + lower_query.len() - 1];
+            let last = chars[i + query_chars.len() - 1];
             let abs_end = last.0 + last.1.len_utf8();
             if abs_start > pos {
                 spans.push(Span::raw(&text[pos..abs_start]));
@@ -318,7 +362,7 @@ fn highlight_text<'a>(text: &'a str, query: &str) -> Vec<Span<'a>> {
                 Style::new().bg(Color::Yellow).fg(Color::Black),
             ));
             pos = abs_end;
-            i += lower_query.len();
+            i += query_chars.len();
             continue;
         }
         i += 1;
@@ -402,7 +446,7 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
             };
             let mut spans = vec![Span::styled(prefix, Style::new().fg(Color::DarkGray))];
             if should_highlight {
-                spans.extend(highlight_text(vl.text, &state.search_query));
+                spans.extend(highlight_text(vl.text, &state.search_query, state.case_sensitive, state.whole_word));
             } else {
                 spans.push(Span::raw(vl.text));
             }
@@ -432,7 +476,7 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
 
 fn render_view_help(frame: &mut Frame, area: Rect, state: &AppState) {
     let help = if state.search_mode == SearchMode::InFile {
-        " \u{2191}\u{2193} Matches  Esc Cancel"
+        " \u{2191}\u{2193} Matches  Alt+c Aa  Alt+w Ww  Esc Cancel"
     } else {
         " \u{2191}\u{2193} Scroll  q Exit  e Edit  / Search"
     };

@@ -1,4 +1,4 @@
-use crossterm::event::{self, Event, KeyCode};
+use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use std::time::Duration;
 
 use crate::state::{Mode, SearchMode};
@@ -15,6 +15,8 @@ pub enum Action {
     Char(char),
     ActivateSearch,
     RepoSearch,
+    ToggleCaseSensitive,
+    ToggleWholeWord,
     None,
 }
 
@@ -31,6 +33,11 @@ pub fn poll_action(
         Event::Key(key) => {
             if search_mode != SearchMode::Off {
                 return match key.code {
+                    KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::ALT) => match c {
+                        'c' => Ok(Action::ToggleCaseSensitive),
+                        'w' => Ok(Action::ToggleWholeWord),
+                        _ => Ok(Action::None),
+                    },
                     KeyCode::Char(c) => Ok(Action::Char(c)),
                     KeyCode::Backspace => Ok(Action::Back),
                     KeyCode::Enter => Ok(Action::Open),

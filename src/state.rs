@@ -50,6 +50,8 @@ pub struct AppState {
     pub search_scroll: usize,
     pub search_match_lines: Vec<usize>,
     pub search_current_match: usize,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
 }
 
 impl AppState {
@@ -76,6 +78,8 @@ impl AppState {
             search_scroll: 0,
             search_match_lines: Vec::new(),
             search_current_match: 0,
+            case_sensitive: false,
+            whole_word: false,
         }
     }
 
@@ -163,12 +167,22 @@ impl AppState {
         self.view_scroll += 1;
     }
 
+    pub fn toggle_case_sensitive(&mut self) {
+        self.case_sensitive = !self.case_sensitive;
+    }
+
+    pub fn toggle_whole_word(&mut self) {
+        self.whole_word = !self.whole_word;
+    }
+
     pub fn enter_file_search(&mut self) {
         self.search_mode = SearchMode::FileName;
         self.search_query = String::new();
         self.search_results = Vec::new();
         self.search_selected = 0;
         self.search_scroll = 0;
+        self.case_sensitive = false;
+        self.whole_word = false;
     }
 
     pub fn enter_content_search(&mut self) {
@@ -177,6 +191,8 @@ impl AppState {
         self.search_results = Vec::new();
         self.search_selected = 0;
         self.search_scroll = 0;
+        self.case_sensitive = false;
+        self.whole_word = false;
     }
 
     pub fn enter_infile_search(&mut self) {
@@ -184,6 +200,8 @@ impl AppState {
         self.search_query = String::new();
         self.search_match_lines = Vec::new();
         self.search_current_match = 0;
+        self.case_sensitive = false;
+        self.whole_word = false;
     }
 
     pub fn cancel_search(&mut self) {
@@ -194,6 +212,8 @@ impl AppState {
         self.search_scroll = 0;
         self.search_match_lines = Vec::new();
         self.search_current_match = 0;
+        self.case_sensitive = false;
+        self.whole_word = false;
     }
 
     pub fn populate_search_results(&mut self, results: Vec<SearchResult>) {
@@ -208,10 +228,29 @@ impl AppState {
         if self.search_query.is_empty() {
             return;
         }
-        let q = self.search_query.to_lowercase();
+        let query_chars: Vec<char> = if self.case_sensitive {
+            self.search_query.chars().collect()
+        } else {
+            self.search_query.to_lowercase().chars().collect()
+        };
         for (i, line) in self.view_content.lines().enumerate() {
-            if line.to_lowercase().contains(&q) {
-                self.search_match_lines.push(i);
+            let haystack_chars: Vec<char> = if self.case_sensitive {
+                line.chars().collect()
+            } else {
+                line.to_lowercase().chars().collect()
+            };
+            if let Some(pos) = haystack_chars.windows(query_chars.len()).position(|w| w == query_chars) {
+                if self.whole_word {
+                    let before_ok = pos == 0
+                        || !haystack_chars[pos - 1].is_alphanumeric();
+                    let after_ok = pos + query_chars.len() >= haystack_chars.len()
+                        || !haystack_chars[pos + query_chars.len()].is_alphanumeric();
+                    if before_ok && after_ok {
+                        self.search_match_lines.push(i);
+                    }
+                } else {
+                    self.search_match_lines.push(i);
+                }
             }
         }
         if !self.search_match_lines.is_empty() {

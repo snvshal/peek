@@ -42,8 +42,10 @@ cargo build --release
 | `e`             | Edit file in `$EDITOR`     | Edit viewed file       |
 | `q`             | Quit                       | Exit viewer            |
 | `Esc`           | Cancel search              | Exit viewer            |
-| `f`             | File name search (live)    | —                      |
-| `/`             | Text content search (live) | In-file search (live)  |
+| `f`             | File name search (live)    | —                         |
+| `/`             | Text content search (live) | In-file search (live)     |
+| `Alt+c`         | Toggle case sensitivity    | Toggle case sensitivity   |
+| `Alt+w`         | Toggle whole word          | Toggle whole word         |
 
 ## Search
 
@@ -51,6 +53,7 @@ cargo build --release
 - **Repo text search** (`/` in browse): live results via `rg`, respects `.gitignore`.
 - **In-file search** (`/` in viewer): live substring match, `↑`/`↓` cycle results, highlighted in yellow.
 - Press `Enter` on a repo text search result to open the file at the matching line with the query pre-filled.
+- While typing a query, press **`Alt+c`** to toggle case sensitivity (`[Aa]`) and **`Alt+w`** to toggle whole-word matching (`[Ww]`). Active toggles shown in yellow in the search header.
 
 ## Viewer
 
