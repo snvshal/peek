@@ -125,9 +125,6 @@ impl AppState {
     }
 
     pub fn view_scroll_down(&mut self) {
-        let max_scroll = self.view_line_count.saturating_sub(1);
-        if self.view_scroll < max_scroll {
-            self.view_scroll += 1;
-        }
+        self.view_scroll += 1;
     }
 }

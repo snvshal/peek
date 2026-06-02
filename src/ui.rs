@@ -148,20 +148,71 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
         return;
     }
 
-    let visible_height = area.height as usize;
+    let line_width = state.view_line_count.to_string().len().max(1);
+    let content_width = (area.width as usize).saturating_sub(line_width + 2);
 
-    let lines: Vec<ListItem> = state
-        .view_content
-        .lines()
-        .skip(state.view_scroll)
+    struct VisualLine<'a> {
+        line_number: usize,
+        text: &'a str,
+        show_number: bool,
+    }
+
+    let mut visual_lines: Vec<VisualLine> = Vec::new();
+
+    for (i, line) in state.view_content.lines().enumerate() {
+        let num = i + 1;
+        let display = if line.is_empty() { " " } else { line };
+
+        if content_width == 0 || display.len() <= content_width {
+            visual_lines.push(VisualLine { line_number: num, text: display, show_number: true });
+        } else {
+            let mut remaining = display;
+            let mut first = true;
+            while !remaining.is_empty() {
+                let split = remaining
+                    .char_indices()
+                    .nth(content_width)
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(remaining.len());
+                let chunk = &remaining[..split];
+                visual_lines.push(VisualLine {
+                    line_number: num,
+                    text: chunk,
+                    show_number: first,
+                });
+                first = false;
+                remaining = &remaining[split..];
+            }
+        }
+    }
+
+    let visible_height = area.height as usize;
+    let total_visual = visual_lines.len();
+
+    let clamped_scroll = if total_visual > 0 {
+        total_visual.saturating_sub(1).min(state.view_scroll)
+    } else {
+        0
+    };
+
+    let items: Vec<ListItem> = visual_lines
+        .into_iter()
+        .skip(clamped_scroll)
         .take(visible_height)
-        .map(|line| {
-            let display = if line.is_empty() { " " } else { line };
-            ListItem::new(Line::from(Span::raw(display)))
+        .map(|vl| {
+            let prefix = if vl.show_number {
+                format!("{:>w$}│ ", vl.line_number, w = line_width)
+            } else {
+                format!("{:>w$}│ ", "", w = line_width)
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(prefix, Style::new().fg(Color::DarkGray)),
+                Span::raw(vl.text),
+            ]))
         })
         .collect();
 
-    let list = List::new(lines);
+    let list = List::new(items);
     frame.render_widget(list, area);
 
     if state.view_truncated {
