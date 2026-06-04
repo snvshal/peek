@@ -6,7 +6,7 @@ use ratatui::{
     widgets::{List, ListItem},
 };
 
-use crate::state::{AppState, Mode, SearchMode};
+use crate::state::{AppState, Mode, SearchMode, ViewDiffState};
 use unicode_width::UnicodeWidthStr;
 
 pub fn render(frame: &mut Frame, state: &mut AppState) {
@@ -137,27 +137,39 @@ fn render_list(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(list, area);
 }
 
+fn render_help_line(frame: &mut Frame, area: Rect, shortcuts: &[(&str, &str)]) {
+    let mut spans = vec![Span::raw(" ")];
+    for (i, &(key, label)) in shortcuts.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled(
+            key,
+            Style::new().fg(Color::Reset).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(label, Style::new().fg(Color::DarkGray)));
+    }
+    frame.render_widget(Line::from(spans), area);
+}
+
 fn render_browse_help(frame: &mut Frame, area: Rect, state: &AppState) {
     let can_edit = state.selected_entry().is_some_and(|e| !e.is_dir);
     let at_root = state.current_path == state.root_path;
 
-    let help = match (can_edit, at_root) {
-        (true, true) => {
-            " \u{2191}\u{2193} Move  Enter Open  e Edit  g Git  f Find File  / Find Text  q Quit"
-        }
-        (true, false) => {
-            " \u{2191}\u{2193} Move  Enter Open  b Parent  e Edit  g Git  f Find File  / Find Text  q Quit"
-        }
-        (false, true) => {
-            " \u{2191}\u{2193} Move  Enter Open  g Git  f Find File  / Find Text  q Quit"
-        }
-        (false, false) => {
-            " \u{2191}\u{2193} Move  Enter Open  b Parent  g Git  f Find File  / Find Text  q Quit"
-        }
-    };
+    let mut shortcuts = vec![("↑↓", "Move"), ("Enter", "Open")];
+    if !at_root {
+        shortcuts.push(("Esc", "Parent"));
+    }
+    if can_edit {
+        shortcuts.push(("e", "Edit"));
+    }
+    shortcuts.push(("g", "Git"));
+    shortcuts.push(("f", "Find File"));
+    shortcuts.push(("/", "Find Text"));
+    shortcuts.push(("q", "Quit"));
 
-    let help = Line::from(Span::styled(help, Style::new().fg(Color::DarkGray)));
-    frame.render_widget(help, area);
+    render_help_line(frame, area, &shortcuts);
 }
 
 fn render_search_header(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -270,13 +282,35 @@ fn render_search_list(frame: &mut Frame, area: Rect, state: &AppState) {
 }
 
 fn render_search_help(frame: &mut Frame, area: Rect, state: &AppState) {
-    let help = if state.search_results.is_empty() {
-        " Type to search  Alt+c Aa  Alt+w Ww  Esc Cancel"
+    let mut shortcuts = Vec::new();
+    if !state.search_results.is_empty() {
+        shortcuts.push(("↑↓", "Navigate"));
+        shortcuts.push(("Enter", "Open"));
+    }
+    shortcuts.push(("Alt+c", "Aa"));
+    shortcuts.push(("Alt+w", "Ww"));
+    shortcuts.push(("Esc", "Cancel"));
+
+    if state.search_results.is_empty() {
+        let mut spans = vec![Span::styled(
+            " Type to search  ",
+            Style::new().fg(Color::DarkGray),
+        )];
+        for (i, &(key, label)) in shortcuts.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw("  "));
+            }
+            spans.push(Span::styled(
+                key,
+                Style::new().fg(Color::Reset).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(label, Style::new().fg(Color::DarkGray)));
+        }
+        frame.render_widget(Line::from(spans), area);
     } else {
-        " \u{2191}\u{2193} Navigate  Enter Open  Alt+c Aa  Alt+w Ww  Esc Cancel"
-    };
-    let help = Line::from(Span::styled(help, Style::new().fg(Color::DarkGray)));
-    frame.render_widget(help, area);
+        render_help_line(frame, area, &shortcuts);
+    }
 }
 
 fn render_view(frame: &mut Frame, state: &AppState) {
@@ -340,8 +374,26 @@ fn render_view_header(frame: &mut Frame, area: Rect, state: &AppState) {
             y: area.y,
         });
     } else {
-        let header = Line::from(Span::styled(path_str, Style::new().fg(Color::Cyan).bold()));
-        frame.render_widget(header, area);
+        let mut spans = vec![Span::styled(path_str, Style::new().fg(Color::Cyan).bold())];
+        if state.view_diff_state != ViewDiffState::Normal {
+            if let Some(branch) = state.get_git_branch() {
+                spans.push(Span::raw(" ["));
+                spans.push(Span::styled(branch, Style::new().fg(Color::Yellow).bold()));
+                spans.push(Span::raw("]"));
+            }
+            if let Some(status) = &state.view_file_status {
+                let status_color = match status.as_str() {
+                    "Staged" => Color::Green,
+                    "Unstaged" => Color::Yellow,
+                    "Untracked" => Color::Magenta,
+                    _ => Color::Reset,
+                };
+                spans.push(Span::raw(" ["));
+                spans.push(Span::styled(status, Style::new().fg(status_color).bold()));
+                spans.push(Span::raw("]"));
+            }
+        }
+        frame.render_widget(Line::from(spans), area);
     }
 }
 
@@ -415,7 +467,7 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
         return;
     }
 
-    if state.view_is_diff {
+    if state.view_diff_state != ViewDiffState::Normal {
         let content_width = area.width as usize;
         struct VisualLine<'a> {
             text: &'a str,
@@ -459,7 +511,10 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
                     Style::new().fg(Color::Red)
                 } else if vl.text.starts_with("@@") {
                     Style::new().fg(Color::Cyan)
-                } else if vl.text.starts_with("diff ") || vl.text.starts_with("index ") {
+                } else if vl.text.starts_with("diff ")
+                    || vl.text.starts_with("index ")
+                    || vl.text.contains("changes in Git")
+                {
                     Style::new().fg(Color::DarkGray)
                 } else {
                     Style::new().fg(Color::Reset)
@@ -573,15 +628,61 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
 }
 
 fn render_view_help(frame: &mut Frame, area: Rect, state: &AppState) {
-    let help = if state.search_mode == SearchMode::InFile {
-        " \u{2191}\u{2193} Matches  Alt+c Aa  Alt+w Ww  Esc Cancel"
-    } else if state.view_is_diff {
-        " \u{2191}\u{2193} Scroll  q/Esc Exit Diff"
+    let mut shortcuts = Vec::new();
+    if state.search_mode == SearchMode::InFile {
+        shortcuts.push(("↑↓", "Matches"));
+        shortcuts.push(("Alt+c", "Aa"));
+        shortcuts.push(("Alt+w", "Ww"));
+        shortcuts.push(("Esc", "Cancel"));
     } else {
-        " \u{2191}\u{2193} Scroll  q Exit  e Edit  / Search"
-    };
-    let help = Line::from(Span::styled(help, Style::new().fg(Color::DarkGray)));
-    frame.render_widget(help, area);
+        let g_label = if state.view_from_git {
+            if state.view_diff_state != ViewDiffState::Normal {
+                "Show File"
+            } else {
+                match state.view_file_status.as_deref() {
+                    Some("Staged") => "Staged Diff",
+                    Some("Unstaged") => "Unstaged Diff",
+                    Some("Untracked") => "Untracked Diff",
+                    _ => "Git Diff",
+                }
+            }
+        } else {
+            match state.view_diff_state {
+                ViewDiffState::Normal => {
+                    if state.view_has_unstaged {
+                        "Unstaged Diff"
+                    } else if state.view_has_staged {
+                        "Staged Diff"
+                    } else if state.view_is_untracked {
+                        "Untracked Diff"
+                    } else {
+                        "Git Diff"
+                    }
+                }
+                ViewDiffState::Unstaged => {
+                    if state.view_has_staged {
+                        "Staged Diff"
+                    } else {
+                        "Show File"
+                    }
+                }
+                ViewDiffState::Staged => "Show File",
+                ViewDiffState::Untracked => "Show File",
+            }
+        };
+
+        shortcuts.push(("↑↓", "Scroll"));
+        if state.view_diff_state == ViewDiffState::Normal {
+            shortcuts.push(("e", "Edit"));
+        }
+        shortcuts.push(("g", g_label));
+        if state.view_diff_state == ViewDiffState::Normal {
+            shortcuts.push(("/", "Search"));
+        }
+        shortcuts.push(("Esc", "Exit"));
+    }
+
+    render_help_line(frame, area, &shortcuts);
 }
 
 fn render_git_status(frame: &mut Frame, state: &mut AppState) {
@@ -672,9 +773,9 @@ fn render_git_status(frame: &mut Frame, state: &mut AppState) {
     }
 
     // Render Help line
-    let help_line = Line::from(Span::styled(
-        " \u{2191}\u{2193} Move  Enter Diff  g/q/Esc Exit Git Mode",
-        Style::new().fg(Color::DarkGray),
-    ));
-    frame.render_widget(help_line, chunks[2]);
+    render_help_line(
+        frame,
+        chunks[2],
+        &[("↑↓", "Move"), ("Enter", "Diff"), ("g", "Exit")],
+    );
 }

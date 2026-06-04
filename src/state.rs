@@ -9,6 +9,14 @@ pub enum Mode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ViewDiffState {
+    Normal,
+    Unstaged,
+    Staged,
+    Untracked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SearchMode {
     Off,
     FileName,
@@ -75,7 +83,12 @@ pub struct AppState {
     pub git_entries: Vec<GitEntry>,
     pub git_selected: usize,
     pub git_scroll: usize,
-    pub view_is_diff: bool,
+    pub view_diff_state: ViewDiffState,
+    pub view_from_git: bool,
+    pub view_file_status: Option<String>,
+    pub view_has_staged: bool,
+    pub view_has_unstaged: bool,
+    pub view_is_untracked: bool,
 }
 
 impl AppState {
@@ -108,7 +121,12 @@ impl AppState {
             git_entries: Vec::new(),
             git_selected: 0,
             git_scroll: 0,
-            view_is_diff: false,
+            view_diff_state: ViewDiffState::Normal,
+            view_from_git: false,
+            view_file_status: None,
+            view_has_staged: false,
+            view_has_unstaged: false,
+            view_is_untracked: false,
         }
     }
 
