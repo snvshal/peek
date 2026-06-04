@@ -13,6 +13,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
     match state.mode {
         Mode::Browse => render_browse(frame, state),
         Mode::View => render_view(frame, state),
+        Mode::GitStatus => render_git_status(frame, state),
     }
 }
 
@@ -52,8 +53,15 @@ fn render_browse(frame: &mut Frame, state: &mut AppState) {
 
 fn render_path(frame: &mut Frame, area: Rect, state: &AppState) {
     let path_str = state.current_path.to_string_lossy().to_string();
-    let path = Line::from(Span::styled(path_str, Style::new().fg(Color::Cyan).bold()));
-    frame.render_widget(path, area);
+    let mut spans = vec![Span::styled(path_str, Style::new().fg(Color::Cyan).bold())];
+
+    if let Some(branch) = state.get_git_branch() {
+        spans.push(Span::raw(" ["));
+        spans.push(Span::styled(branch, Style::new().fg(Color::Yellow).bold()));
+        spans.push(Span::raw("]"));
+    }
+
+    frame.render_widget(Line::from(spans), area);
 }
 
 fn render_list(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -135,14 +143,16 @@ fn render_browse_help(frame: &mut Frame, area: Rect, state: &AppState) {
 
     let help = match (can_edit, at_root) {
         (true, true) => {
-            " \u{2191}\u{2193} Move  Enter Open  e Edit  f Find File  / Find Text  q Quit"
+            " \u{2191}\u{2193} Move  Enter Open  e Edit  g Git  f Find File  / Find Text  q Quit"
         }
         (true, false) => {
-            " \u{2191}\u{2193} Move  Enter Open  b Parent  e Edit  f Find File  / Find Text  q Quit"
+            " \u{2191}\u{2193} Move  Enter Open  b Parent  e Edit  g Git  f Find File  / Find Text  q Quit"
         }
-        (false, true) => " \u{2191}\u{2193} Move  Enter Open  f Find File  / Find Text  q Quit",
+        (false, true) => {
+            " \u{2191}\u{2193} Move  Enter Open  g Git  f Find File  / Find Text  q Quit"
+        }
         (false, false) => {
-            " \u{2191}\u{2193} Move  Enter Open  b Parent  f Find File  / Find Text  q Quit"
+            " \u{2191}\u{2193} Move  Enter Open  b Parent  g Git  f Find File  / Find Text  q Quit"
         }
     };
 
@@ -405,6 +415,64 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
         return;
     }
 
+    if state.view_is_diff {
+        let content_width = area.width as usize;
+        struct VisualLine<'a> {
+            text: &'a str,
+        }
+        let mut visual_lines: Vec<VisualLine> = Vec::new();
+        for line in state.view_content.lines() {
+            let display = if line.is_empty() { " " } else { line };
+            if content_width == 0 || display.len() <= content_width {
+                visual_lines.push(VisualLine { text: display });
+            } else {
+                let mut remaining = display;
+                while !remaining.is_empty() {
+                    let split = remaining
+                        .char_indices()
+                        .nth(content_width)
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(remaining.len());
+                    let chunk = &remaining[..split];
+                    visual_lines.push(VisualLine { text: chunk });
+                    remaining = &remaining[split..];
+                }
+            }
+        }
+
+        let visible_height = area.height as usize;
+        let total_visual = visual_lines.len();
+        let clamped_scroll = if total_visual > 0 {
+            total_visual.saturating_sub(1).min(state.view_scroll)
+        } else {
+            0
+        };
+
+        let items: Vec<ListItem> = visual_lines
+            .into_iter()
+            .skip(clamped_scroll)
+            .take(visible_height)
+            .map(|vl| {
+                let style = if vl.text.starts_with('+') && !vl.text.starts_with("+++") {
+                    Style::new().fg(Color::Green)
+                } else if vl.text.starts_with('-') && !vl.text.starts_with("---") {
+                    Style::new().fg(Color::Red)
+                } else if vl.text.starts_with("@@") {
+                    Style::new().fg(Color::Cyan)
+                } else if vl.text.starts_with("diff ") || vl.text.starts_with("index ") {
+                    Style::new().fg(Color::DarkGray)
+                } else {
+                    Style::new().fg(Color::Reset)
+                };
+                ListItem::new(Line::from(Span::styled(vl.text, style)))
+            })
+            .collect();
+
+        let list = List::new(items);
+        frame.render_widget(list, area);
+        return;
+    }
+
     let line_width = state.view_line_count.to_string().len().max(1);
     let content_width = (area.width as usize).saturating_sub(line_width + 2);
 
@@ -507,9 +575,106 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
 fn render_view_help(frame: &mut Frame, area: Rect, state: &AppState) {
     let help = if state.search_mode == SearchMode::InFile {
         " \u{2191}\u{2193} Matches  Alt+c Aa  Alt+w Ww  Esc Cancel"
+    } else if state.view_is_diff {
+        " \u{2191}\u{2193} Scroll  q/Esc Exit Diff"
     } else {
         " \u{2191}\u{2193} Scroll  q Exit  e Edit  / Search"
     };
     let help = Line::from(Span::styled(help, Style::new().fg(Color::DarkGray)));
     frame.render_widget(help, area);
+}
+
+fn render_git_status(frame: &mut Frame, state: &mut AppState) {
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .split(frame.area());
+
+    state.git_ensure_visible(chunks[1].height as usize);
+
+    // Render Git Header
+    let mut header_spans = vec![
+        Span::styled("Git Changes: ", Style::new().fg(Color::Cyan).bold()),
+        Span::raw(state.current_path.to_string_lossy().to_string()),
+    ];
+    if let Some(branch) = state.get_git_branch() {
+        header_spans.push(Span::raw(" ["));
+        header_spans.push(Span::styled(branch, Style::new().fg(Color::Yellow).bold()));
+        header_spans.push(Span::raw("]"));
+    }
+    frame.render_widget(Line::from(header_spans), chunks[0]);
+
+    // Render Git List
+    if state.git_entries.is_empty() {
+        let empty_line = Line::from(Span::styled(
+            " No changes in git repository",
+            Style::new().fg(Color::DarkGray),
+        ));
+        frame.render_widget(empty_line, chunks[1]);
+    } else {
+        let visible_height = chunks[1].height as usize;
+        let iter = state
+            .git_entries
+            .iter()
+            .enumerate()
+            .skip(state.git_scroll)
+            .take(visible_height);
+
+        let items: Vec<ListItem> = iter
+            .map(|(i, entry)| {
+                if entry.is_header {
+                    let header_style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+                    ListItem::new(Line::from(Span::styled(
+                        format!("--- {} ---", entry.display_path),
+                        header_style,
+                    )))
+                } else {
+                    let is_selected = i == state.git_selected;
+                    let prefix = if is_selected { ">" } else { " " };
+
+                    let status_color = match entry.category {
+                        crate::state::GitCategory::Staged => Color::Green,
+                        crate::state::GitCategory::Unstaged => Color::Yellow,
+                        crate::state::GitCategory::Untracked => Color::Magenta,
+                        _ => Color::Reset,
+                    };
+
+                    let status_span = Span::styled(
+                        format!("[{}]", entry.status),
+                        Style::new().fg(status_color).bold(),
+                    );
+
+                    let path_style = if is_selected {
+                        Style::new()
+                            .fg(Color::Black)
+                            .bg(Color::White)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(Color::Reset)
+                    };
+
+                    let path_span = Span::styled(format!("  {}", entry.display_path), path_style);
+
+                    let line = Line::from(vec![
+                        Span::styled(format!(" {} ", prefix), Style::new().fg(Color::White)),
+                        status_span,
+                        path_span,
+                    ]);
+                    ListItem::new(line)
+                }
+            })
+            .collect();
+
+        let list = List::new(items);
+        frame.render_widget(list, chunks[1]);
+    }
+
+    // Render Help line
+    let help_line = Line::from(Span::styled(
+        " \u{2191}\u{2193} Move  Enter Diff  g/q/Esc Exit Git Mode",
+        Style::new().fg(Color::DarkGray),
+    ));
+    frame.render_widget(help_line, chunks[2]);
 }

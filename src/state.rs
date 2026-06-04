@@ -5,6 +5,7 @@ use std::process::Command;
 pub enum Mode {
     Browse,
     View,
+    GitStatus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -28,6 +29,23 @@ pub struct SearchResult {
     pub path: PathBuf,
     pub line: usize,
     pub content: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GitCategory {
+    Header,
+    Staged,
+    Unstaged,
+    Untracked,
+}
+
+#[derive(Debug, Clone)]
+pub struct GitEntry {
+    pub path: PathBuf,
+    pub display_path: String,
+    pub status: String,
+    pub is_header: bool,
+    pub category: GitCategory,
 }
 
 pub struct AppState {
@@ -54,6 +72,10 @@ pub struct AppState {
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub search_tool_error: Option<String>,
+    pub git_entries: Vec<GitEntry>,
+    pub git_selected: usize,
+    pub git_scroll: usize,
+    pub view_is_diff: bool,
 }
 
 impl AppState {
@@ -83,6 +105,10 @@ impl AppState {
             case_sensitive: false,
             whole_word: false,
             search_tool_error: None,
+            git_entries: Vec::new(),
+            git_selected: 0,
+            git_scroll: 0,
+            view_is_diff: false,
         }
     }
 
@@ -331,6 +357,211 @@ impl AppState {
             self.search_scroll = self.search_selected;
         } else if self.search_selected >= self.search_scroll + visible_height {
             self.search_scroll = self.search_selected.saturating_sub(visible_height - 1);
+        }
+    }
+
+    fn get_repo_root(&self) -> Option<PathBuf> {
+        let output = Command::new("git")
+            .args(["rev-parse", "--show-toplevel"])
+            .current_dir(&self.current_path)
+            .output()
+            .ok()?;
+        if output.status.success() {
+            let path_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            Some(PathBuf::from(path_str))
+        } else {
+            None
+        }
+    }
+
+    pub fn get_git_branch(&self) -> Option<String> {
+        let output = Command::new("git")
+            .args(["branch", "--show-current"])
+            .current_dir(&self.current_path)
+            .output()
+            .ok()?;
+        if output.status.success() {
+            let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !branch.is_empty() {
+                return Some(branch);
+            }
+        }
+        // Fallback to rev-parse
+        let output = Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(&self.current_path)
+            .output()
+            .ok()?;
+        if output.status.success() {
+            let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !branch.is_empty() {
+                return Some(branch);
+            }
+        }
+        None
+    }
+
+    pub fn load_git_entries(&mut self) -> Result<(), String> {
+        let repo_root = self
+            .get_repo_root()
+            .ok_or_else(|| "Not a git repository".to_string())?;
+
+        let output = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&self.current_path)
+            .output()
+            .map_err(|e| format!("Failed to run git status: {}", e))?;
+
+        if !output.status.success() {
+            return Err("Failed to get git status".to_string());
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        let mut staged = Vec::new();
+        let mut unstaged = Vec::new();
+        let mut untracked = Vec::new();
+
+        for line in stdout.lines() {
+            if line.len() < 4 {
+                continue;
+            }
+            let x = line.chars().nth(0).unwrap_or(' ');
+            let y = line.chars().nth(1).unwrap_or(' ');
+
+            let path_part = &line[3..];
+            // Remove quotes if present
+            let clean_path = if path_part.starts_with('"') && path_part.ends_with('"') {
+                &path_part[1..path_part.len() - 1]
+            } else {
+                path_part
+            };
+
+            // Check for rename "path1 -> path2"
+            let final_path = if clean_path.contains(" -> ") {
+                clean_path.split(" -> ").last().unwrap_or(clean_path)
+            } else {
+                clean_path
+            };
+
+            let abs_path = repo_root.join(final_path);
+            let display_path = final_path.to_string();
+
+            // 1. Staged Changes
+            if x != ' ' && x != '?' && x != '!' {
+                staged.push(GitEntry {
+                    path: abs_path.clone(),
+                    display_path: display_path.clone(),
+                    status: x.to_string(),
+                    is_header: false,
+                    category: GitCategory::Staged,
+                });
+            }
+
+            // 2. Unstaged Changes
+            if y != ' ' && y != '?' && y != '!' {
+                unstaged.push(GitEntry {
+                    path: abs_path.clone(),
+                    display_path: display_path.clone(),
+                    status: y.to_string(),
+                    is_header: false,
+                    category: GitCategory::Unstaged,
+                });
+            }
+
+            // 3. Untracked Files
+            if x == '?' && y == '?' {
+                untracked.push(GitEntry {
+                    path: abs_path,
+                    display_path,
+                    status: "?".to_string(),
+                    is_header: false,
+                    category: GitCategory::Untracked,
+                });
+            }
+        }
+
+        let mut entries = Vec::new();
+
+        if !staged.is_empty() {
+            entries.push(GitEntry {
+                path: PathBuf::new(),
+                display_path: "Staged Changes".to_string(),
+                status: String::new(),
+                is_header: true,
+                category: GitCategory::Header,
+            });
+            entries.extend(staged);
+        }
+
+        if !unstaged.is_empty() {
+            entries.push(GitEntry {
+                path: PathBuf::new(),
+                display_path: "Unstaged Changes".to_string(),
+                status: String::new(),
+                is_header: true,
+                category: GitCategory::Header,
+            });
+            entries.extend(unstaged);
+        }
+
+        if !untracked.is_empty() {
+            entries.push(GitEntry {
+                path: PathBuf::new(),
+                display_path: "Untracked Files".to_string(),
+                status: String::new(),
+                is_header: true,
+                category: GitCategory::Header,
+            });
+            entries.extend(untracked);
+        }
+
+        self.git_entries = entries;
+        self.git_selected = 0;
+        self.git_scroll = 0;
+
+        // Select first non-header item
+        if !self.git_entries.is_empty()
+            && self.git_entries[0].is_header
+            && self.git_entries.len() > 1
+        {
+            self.git_selected = 1;
+        }
+
+        Ok(())
+    }
+
+    pub fn git_up(&mut self) {
+        let mut idx = self.git_selected;
+        while idx > 0 {
+            idx -= 1;
+            if !self.git_entries[idx].is_header {
+                self.git_selected = idx;
+                break;
+            }
+        }
+    }
+
+    pub fn git_down(&mut self) {
+        let mut idx = self.git_selected;
+        while idx + 1 < self.git_entries.len() {
+            idx += 1;
+            if !self.git_entries[idx].is_header {
+                self.git_selected = idx;
+                break;
+            }
+        }
+    }
+
+    pub fn git_ensure_visible(&mut self, visible_height: usize) {
+        let total = self.git_entries.len();
+        if total == 0 {
+            return;
+        }
+        if self.git_selected < self.git_scroll {
+            self.git_scroll = self.git_selected;
+        } else if self.git_selected >= self.git_scroll + visible_height {
+            self.git_scroll = self.git_selected.saturating_sub(visible_height - 1);
         }
     }
 }

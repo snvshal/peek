@@ -29,6 +29,13 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
         match action {
             Action::Quit => {
                 if state.mode == Mode::View {
+                    if state.view_is_diff {
+                        state.mode = Mode::GitStatus;
+                        state.view_is_diff = false;
+                    } else {
+                        state.mode = Mode::Browse;
+                    }
+                } else if state.mode == Mode::GitStatus {
                     state.mode = Mode::Browse;
                 } else {
                     break;
@@ -72,6 +79,13 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         }
                     }
                 } else if state.mode == Mode::View {
+                    if state.view_is_diff {
+                        state.mode = Mode::GitStatus;
+                        state.view_is_diff = false;
+                    } else {
+                        state.mode = Mode::Browse;
+                    }
+                } else if state.mode == Mode::GitStatus {
                     state.mode = Mode::Browse;
                 }
             }
@@ -79,6 +93,13 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 if state.search_mode != SearchMode::Off {
                     state.cancel_search();
                 } else if state.mode == Mode::View {
+                    if state.view_is_diff {
+                        state.mode = Mode::GitStatus;
+                        state.view_is_diff = false;
+                    } else {
+                        state.mode = Mode::Browse;
+                    }
+                } else if state.mode == Mode::GitStatus {
                     state.mode = Mode::Browse;
                 }
             }
@@ -93,6 +114,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     match state.mode {
                         Mode::Browse => state.up(),
                         Mode::View => state.view_scroll_up(),
+                        Mode::GitStatus => state.git_up(),
                     }
                 }
             }
@@ -107,6 +129,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     match state.mode {
                         Mode::Browse => state.down(),
                         Mode::View => state.view_scroll_down(),
+                        Mode::GitStatus => state.git_down(),
                     }
                 }
             }
@@ -134,11 +157,11 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     }
                 }
                 SearchMode::InFile => {}
-                SearchMode::Off => {
-                    if state.mode == Mode::Browse {
-                        handle_open(&mut state)?;
-                    }
-                }
+                SearchMode::Off => match state.mode {
+                    Mode::Browse => handle_open(&mut state)?,
+                    Mode::GitStatus => handle_git_open(&mut state)?,
+                    _ => {}
+                },
             },
             Action::Char(c) => {
                 if state.search_mode != SearchMode::Off {
@@ -170,6 +193,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             Action::ActivateSearch => match state.mode {
                 Mode::Browse => state.enter_file_search(),
                 Mode::View => state.enter_infile_search(),
+                _ => {}
             },
             Action::RepoSearch => {
                 if state.mode == Mode::Browse {
@@ -239,6 +263,18 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     _ => {}
                 }
             }
+            Action::GitMode => {
+                if state.mode == Mode::Browse {
+                    match state.load_git_entries() {
+                        Ok(()) => {
+                            state.mode = Mode::GitStatus;
+                        }
+                        Err(e) => {
+                            state.error_message = Some(e);
+                        }
+                    }
+                }
+            }
             Action::None => {}
         }
     }
@@ -280,6 +316,58 @@ fn handle_open(state: &mut AppState) -> io::Result<()> {
         let filepath = state.current_path.join(&entry.name);
         open_entry(state, filepath)?;
     }
+    Ok(())
+}
+
+fn handle_git_open(state: &mut AppState) -> io::Result<()> {
+    if state.git_entries.is_empty() {
+        return Ok(());
+    }
+    let entry = &state.git_entries[state.git_selected];
+    if entry.is_header {
+        return Ok(());
+    }
+
+    let path = &entry.path;
+    let mut args = Vec::new();
+    match entry.category {
+        crate::state::GitCategory::Staged => {
+            args.extend(&["diff", "--cached", "--color=never", "--"]);
+            args.push(path.to_str().unwrap_or(""));
+        }
+        crate::state::GitCategory::Unstaged => {
+            args.extend(&["diff", "--color=never", "--"]);
+            args.push(path.to_str().unwrap_or(""));
+        }
+        crate::state::GitCategory::Untracked => {
+            args.extend(&["diff", "--no-index", "--color=never", "/dev/null"]);
+            args.push(path.to_str().unwrap_or(""));
+        }
+        _ => return Ok(()),
+    }
+
+    let output = Command::new("git")
+        .args(&args)
+        .current_dir(&state.current_path)
+        .output();
+
+    match output {
+        Ok(out) => {
+            let diff_str = String::from_utf8_lossy(&out.stdout).to_string();
+            state.view_content = diff_str;
+            state.view_path = path.clone();
+            state.view_is_diff = true;
+            state.view_scroll = 0;
+            state.view_line_count = state.view_content.lines().count();
+            state.view_is_binary = false;
+            state.view_truncated = false;
+            state.mode = Mode::View;
+        }
+        Err(e) => {
+            state.error_message = Some(format!("Failed to run git diff: {}", e));
+        }
+    }
+
     Ok(())
 }
 
@@ -431,6 +519,16 @@ fn handle_edit(
                 return Ok(());
             }
             state.current_path.join(&entry.name)
+        }
+        Mode::GitStatus => {
+            if state.git_entries.is_empty() {
+                return Ok(());
+            }
+            let entry = &state.git_entries[state.git_selected];
+            if entry.is_header {
+                return Ok(());
+            }
+            entry.path.clone()
         }
     };
 

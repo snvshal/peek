@@ -17,6 +17,7 @@ pub enum Action {
     RepoSearch,
     ToggleCaseSensitive,
     ToggleWholeWord,
+    GitMode,
     None,
 }
 
@@ -68,6 +69,14 @@ pub fn poll_action(
                     KeyCode::Esc => Ok(Action::Back),
                     KeyCode::Char('f') => Ok(Action::ActivateSearch),
                     KeyCode::Char('/') => Ok(Action::RepoSearch),
+                    KeyCode::Char('g') => Ok(Action::GitMode),
+                    _ => Ok(Action::None),
+                },
+                Mode::GitStatus => match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => Ok(Action::Up),
+                    KeyCode::Down | KeyCode::Char('j') => Ok(Action::Down),
+                    KeyCode::Enter | KeyCode::Char('l') => Ok(Action::Open),
+                    KeyCode::Char('g') | KeyCode::Char('q') | KeyCode::Esc => Ok(Action::Quit),
                     _ => Ok(Action::None),
                 },
             }
