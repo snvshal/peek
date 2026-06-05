@@ -4,14 +4,14 @@ Minimal, fast terminal file explorer — navigate directories and view files inl
 
 ```
 ┌──────────────────────────────────────┐
-│ ~/projects                           │
+│ ~/projects  [main]                   │
 ├──────────────────────────────────────┤
 │ > src/                               │
 │   Cargo.toml                         │
 │   README.md                          │
 ├──────────────────────────────────────┤
-│ ↑↓ Move  Enter Open  b Parent  e Edit│
-│ f Find File  / Find Text  q Quit     │
+│ ↑↓ Move  Enter Open  Esc Parent      │
+│ e Edit  g Git  f Find  / Find  q Quit│
 └──────────────────────────────────────┘
 ```
 
@@ -66,18 +66,18 @@ peek --version          # show version
 
 ## Keys
 
-| Key             | Browse mode                | Viewer mode             |
-| --------------- | -------------------------- | ----------------------- |
-| `↑`/`↓` `j`/`k` | Move selection             | Scroll / cycle matches  |
-| `Enter` `l`     | Open dir / view file       | —                       |
-| `b`             | Parent dir (not at root)   | —                       |
-| `e`             | Edit file in `$EDITOR`     | Edit viewed file        |
-| `q`             | Quit                       | Exit viewer             |
-| `Esc`           | Cancel search              | Exit viewer             |
-| `f`             | File name search (live)    | —                       |
-| `/`             | Text content search (live) | In-file search (live)   |
-| `Alt+c`         | Toggle case sensitivity    | Toggle case sensitivity |
-| `Alt+w`         | Toggle whole word          | Toggle whole word       |
+| Key             | Browse mode                | Viewer mode                  | Git status mode       |
+| --------------- | -------------------------- | ---------------------------- | --------------------- |
+| `↑`/`↓` `j`/`k` | Move selection             | Scroll / cycle matches       | Move selection        |
+| `Enter` `l`     | Open dir / view file       | —                            | Show diff / combined  |
+| `Esc`           | Parent dir (not at root)   | Exit viewer / back to git    | Exit to browse        |
+| `e`             | Edit file in `$EDITOR`     | Edit viewed file             | —                     |
+| `g`             | Enter git status           | Cycle diffs / show file      | Exit to browse        |
+| `q`             | Quit                       | Exit viewer                  | Quit                  |
+| `f`             | File name search (live)    | —                            | —                     |
+| `/`             | Text content search (live) | In-file search (live)        | —                     |
+| `Alt+c`         | Toggle case sensitivity    | Toggle case sensitivity      | —                     |
+| `Alt+w`         | Toggle whole word          | Toggle whole word            | —                     |
 
 ## Search
 
@@ -92,6 +92,41 @@ peek --version          # show version
 - Inline file viewer with line numbers and long-line wrapping.
 - Truncates at 100 KB. Binary files detected and flagged.
 - Continuation lines show blank padding instead of repeating the line number.
+
+## Git Integration
+
+Press `g` in browse mode to open git status. Files are grouped as
+**Staged**, **Unstaged**, and **Untracked** changes.
+
+- `↑`/`↓` to move between entries.
+- `Enter` on a file to view its diff (staged, unstaged, or untracked).
+- `Enter` on a header (e.g. **Staged Changes**) to view a combined diff
+  of all files in that category.
+- `g` in viewer mode cycles between the current file, its staged diff,
+  unstaged diff, and untracked diff.
+- `e` is disabled in git status and combined diff views.
+- `Esc` returns from a diff view to the git status list.
+
+The current branch name is shown in the path bar and git headers.
+
+## Development
+
+```bash
+# Build (debug)
+cargo build
+
+# Build (release)
+cargo build --release
+
+# Run clippy lints
+cargo clippy -- -D warnings
+
+# Format code
+cargo fmt
+
+# Run tests
+cargo test
+```
 
 ## Philosophy
 

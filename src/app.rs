@@ -203,7 +203,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                             if state.view_from_git {
                                 state.mode = Mode::GitStatus;
                                 if let Err(e) = state.load_git_entries() {
-                                    state.error_message = Some(e);
+                                    state.error_message = Some(e.to_string());
                                 }
                             } else {
                                 state.mode = Mode::Browse;
@@ -270,7 +270,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                                 state.mode = Mode::GitStatus;
                             }
                             Err(e) => {
-                                state.error_message = Some(e);
+                                state.error_message = Some(e.to_string());
                             }
                         }
                     } else if state.mode == Mode::View {
@@ -376,40 +376,40 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                                 ViewDiffState::Unstaged => {
                                     let diff_content =
                                         get_unstaged_diff(&state.current_path, &state.view_path);
-                                    state.view_content = diff_content;
-                                    state.view_scroll = 0;
-                                    state.view_diff_state = ViewDiffState::Unstaged;
-                                    let status_label = if has_unstaged {
+                                    let label = if has_unstaged {
                                         "Unstaged"
                                     } else {
                                         "No Changes"
                                     };
-                                    state.view_file_status = Some(status_label.to_string());
-                                    state.view_line_count = state.view_content.lines().count();
-                                    state.view_is_binary = false;
-                                    state.view_truncated = false;
+                                    state.enter_view(
+                                        state.view_path.clone(),
+                                        diff_content,
+                                        ViewDiffState::Unstaged,
+                                        false,
+                                        Some(label.to_string()),
+                                    );
                                 }
                                 ViewDiffState::Staged => {
                                     let diff_content =
                                         get_staged_diff(&state.current_path, &state.view_path);
-                                    state.view_content = diff_content;
-                                    state.view_scroll = 0;
-                                    state.view_diff_state = ViewDiffState::Staged;
-                                    state.view_file_status = Some("Staged".to_string());
-                                    state.view_line_count = state.view_content.lines().count();
-                                    state.view_is_binary = false;
-                                    state.view_truncated = false;
+                                    state.enter_view(
+                                        state.view_path.clone(),
+                                        diff_content,
+                                        ViewDiffState::Staged,
+                                        false,
+                                        Some("Staged".to_string()),
+                                    );
                                 }
                                 ViewDiffState::Untracked => {
                                     let diff_content =
                                         get_untracked_diff(&state.current_path, &state.view_path);
-                                    state.view_content = diff_content;
-                                    state.view_scroll = 0;
-                                    state.view_diff_state = ViewDiffState::Untracked;
-                                    state.view_file_status = Some("Untracked".to_string());
-                                    state.view_line_count = state.view_content.lines().count();
-                                    state.view_is_binary = false;
-                                    state.view_truncated = false;
+                                    state.enter_view(
+                                        state.view_path.clone(),
+                                        diff_content,
+                                        ViewDiffState::Untracked,
+                                        false,
+                                        Some("Untracked".to_string()),
+                                    );
                                 }
                             }
                         }
@@ -433,20 +433,19 @@ fn open_entry(state: &mut AppState, filepath: PathBuf) -> io::Result<()> {
         Ok(content) => {
             let (has_staged, has_unstaged, is_untracked) =
                 get_file_git_status(&state.current_path, &filepath);
-            state.mode = Mode::View;
-            state.view_content = content.content;
-            state.view_scroll = 0;
-            state.view_path = filepath;
+            state.enter_view(
+                filepath,
+                content.content,
+                ViewDiffState::Normal,
+                false,
+                None,
+            );
             state.view_is_binary = content.is_binary;
             state.view_truncated = content.truncated;
             state.view_line_count = content.line_count;
-            state.view_diff_state = ViewDiffState::Normal;
-            state.view_from_git = false;
-            state.view_file_status = None;
             state.view_has_staged = has_staged;
             state.view_has_unstaged = has_unstaged;
             state.view_is_untracked = is_untracked;
-            state.error_message = None;
         }
         Err(e) => {
             state.error_message = Some(format!("Cannot read file: {}", e));
@@ -499,16 +498,13 @@ fn handle_git_open(state: &mut AppState) -> io::Result<()> {
                         }
                     }
                 }
-                state.view_content = diff_str;
-                state.view_path = state.root_path.clone();
-                state.view_diff_state = ViewDiffState::Untracked;
-                state.view_from_git = true;
-                state.view_file_status = Some("Untracked (All)".to_string());
-                state.view_scroll = 0;
-                state.view_line_count = state.view_content.lines().count();
-                state.view_is_binary = false;
-                state.view_truncated = false;
-                state.mode = Mode::View;
+                state.enter_view(
+                    state.root_path.clone(),
+                    diff_str,
+                    ViewDiffState::Untracked,
+                    true,
+                    Some("Untracked (All)".to_string()),
+                );
                 return Ok(());
             }
             _ => return Ok(()),
@@ -521,8 +517,13 @@ fn handle_git_open(state: &mut AppState) -> io::Result<()> {
 
         match output {
             Ok(out) => {
-                let diff_str = String::from_utf8_lossy(&out.stdout).to_string();
-                state.view_content = if diff_str.is_empty() {
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    state.error_message = Some(format!("git diff failed: {}", stderr));
+                    return Ok(());
+                }
+                let raw_diff = String::from_utf8_lossy(&out.stdout).to_string();
+                let content = if raw_diff.is_empty() {
                     match entry.display_path.as_str() {
                         "Staged Changes" => {
                             "No staged changes in Git for this repository".to_string()
@@ -533,25 +534,25 @@ fn handle_git_open(state: &mut AppState) -> io::Result<()> {
                         _ => "No changes in Git".to_string(),
                     }
                 } else {
-                    diff_str
+                    raw_diff
                 };
-                state.view_path = state.root_path.clone();
-                state.view_diff_state = match entry.display_path.as_str() {
+                let diff_state = match entry.display_path.as_str() {
                     "Staged Changes" => ViewDiffState::Staged,
                     "Unstaged Changes" => ViewDiffState::Unstaged,
                     _ => ViewDiffState::Normal,
                 };
-                state.view_from_git = true;
-                state.view_file_status = Some(match entry.display_path.as_str() {
-                    "Staged Changes" => "Staged (All)".to_string(),
-                    "Unstaged Changes" => "Unstaged (All)".to_string(),
-                    _ => "".to_string(),
-                });
-                state.view_scroll = 0;
-                state.view_line_count = state.view_content.lines().count();
-                state.view_is_binary = false;
-                state.view_truncated = false;
-                state.mode = Mode::View;
+                let file_status = match entry.display_path.as_str() {
+                    "Staged Changes" => "Staged (All)",
+                    "Unstaged Changes" => "Unstaged (All)",
+                    _ => "",
+                };
+                state.enter_view(
+                    state.root_path.clone(),
+                    content,
+                    diff_state,
+                    true,
+                    Some(file_status.to_string()),
+                );
             }
             Err(e) => {
                 state.error_message = Some(format!("Failed to run git diff: {}", e));
@@ -585,32 +586,36 @@ fn handle_git_open(state: &mut AppState) -> io::Result<()> {
 
     match output {
         Ok(out) => {
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                state.error_message = Some(format!("git diff failed: {}", stderr));
+                return Ok(());
+            }
             let (has_staged, has_unstaged, is_untracked) =
                 get_file_git_status(&state.current_path, path);
             let diff_str = String::from_utf8_lossy(&out.stdout).to_string();
-            state.view_content = diff_str;
-            state.view_path = path.clone();
-            state.view_diff_state = match entry.category {
+            let diff_state = match entry.category {
                 crate::state::GitCategory::Staged => ViewDiffState::Staged,
                 crate::state::GitCategory::Unstaged => ViewDiffState::Unstaged,
                 crate::state::GitCategory::Untracked => ViewDiffState::Untracked,
                 _ => ViewDiffState::Normal,
             };
-            state.view_from_git = true;
-            state.view_file_status = Some(match entry.category {
-                crate::state::GitCategory::Staged => "Staged".to_string(),
-                crate::state::GitCategory::Unstaged => "Unstaged".to_string(),
-                crate::state::GitCategory::Untracked => "Untracked".to_string(),
-                _ => "".to_string(),
-            });
-            state.view_scroll = 0;
-            state.view_line_count = state.view_content.lines().count();
-            state.view_is_binary = false;
-            state.view_truncated = false;
+            let file_status = match entry.category {
+                crate::state::GitCategory::Staged => "Staged",
+                crate::state::GitCategory::Unstaged => "Unstaged",
+                crate::state::GitCategory::Untracked => "Untracked",
+                _ => "",
+            };
+            state.enter_view(
+                path.clone(),
+                diff_str,
+                diff_state,
+                true,
+                Some(file_status.to_string()),
+            );
             state.view_has_staged = has_staged;
             state.view_has_unstaged = has_unstaged;
             state.view_is_untracked = is_untracked;
-            state.mode = Mode::View;
         }
         Err(e) => {
             state.error_message = Some(format!("Failed to run git diff: {}", e));
@@ -889,11 +894,14 @@ fn edit_file(
 }
 
 fn is_whole_word(text: &str, query: &str) -> bool {
-    text.find(query).is_some_and(|pos| {
-        let is_word = |&b: &u8| b.is_ascii_alphanumeric() || b == b'_';
-        let before_ok = pos == 0 || !is_word(&text.as_bytes()[pos - 1]);
-        let after_byte = pos + query.len();
-        let after_ok = after_byte >= text.len() || !is_word(&text.as_bytes()[after_byte]);
+    text.find(query).is_some_and(|byte_pos| {
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let chars: Vec<char> = text.chars().collect();
+        let query_chars: Vec<char> = query.chars().collect();
+        let char_pos = text[..byte_pos].chars().count();
+        let before_ok = char_pos == 0 || !is_word(chars[char_pos - 1]);
+        let after_ok = char_pos + query_chars.len() >= chars.len()
+            || !is_word(chars[char_pos + query_chars.len()]);
         before_ok && after_ok
     })
 }

@@ -1,3 +1,4 @@
+use std::io;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -162,7 +163,6 @@ impl AppState {
             }
         } else {
             self.selected_index = self.entries.len() - 1;
-            self.scroll_offset = self.selected_index;
         }
     }
 
@@ -236,6 +236,27 @@ impl AppState {
             None
         };
         Ok(())
+    }
+
+    pub fn enter_view(
+        &mut self,
+        path: PathBuf,
+        content: String,
+        diff_state: ViewDiffState,
+        from_git: bool,
+        file_status: Option<String>,
+    ) {
+        self.view_line_count = content.lines().count();
+        self.view_path = path;
+        self.view_content = content;
+        self.view_scroll = 0;
+        self.view_diff_state = diff_state;
+        self.view_from_git = from_git;
+        self.view_file_status = file_status;
+        self.view_is_binary = false;
+        self.view_truncated = false;
+        self.error_message = None;
+        self.mode = Mode::View;
     }
 
     pub fn view_scroll_up(&mut self) {
@@ -463,19 +484,18 @@ impl AppState {
         None
     }
 
-    pub fn load_git_entries(&mut self) -> Result<(), String> {
+    pub fn load_git_entries(&mut self) -> io::Result<()> {
         let repo_root = self
             .get_repo_root()
-            .ok_or_else(|| "Not a git repository".to_string())?;
+            .ok_or_else(|| io::Error::other("Not a git repository"))?;
 
         let output = Command::new("git")
             .args(["status", "--porcelain"])
             .current_dir(&self.current_path)
-            .output()
-            .map_err(|e| format!("Failed to run git status: {}", e))?;
+            .output()?;
 
         if !output.status.success() {
-            return Err("Failed to get git status".to_string());
+            return Err(io::Error::other("Failed to get git status"));
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -492,22 +512,26 @@ impl AppState {
             let y = line.chars().nth(1).unwrap_or(' ');
 
             let path_part = &line[3..];
-            // Remove quotes if present
+            // Remove quotes if present and unescape C-style escapes
             let clean_path = if path_part.starts_with('"') && path_part.ends_with('"') {
-                &path_part[1..path_part.len() - 1]
+                unescape_git_path(&path_part[1..path_part.len() - 1])
             } else {
-                path_part
+                path_part.to_string()
             };
 
             // Check for rename "path1 -> path2"
             let final_path = if clean_path.contains(" -> ") {
-                clean_path.split(" -> ").last().unwrap_or(clean_path)
+                clean_path
+                    .split(" -> ")
+                    .last()
+                    .unwrap_or(&clean_path)
+                    .to_string()
             } else {
                 clean_path
             };
 
-            let abs_path = repo_root.join(final_path);
-            let display_path = final_path.to_string();
+            let abs_path = repo_root.join(&final_path);
+            let display_path = final_path;
 
             // 1. Staged Changes
             if x != ' ' && x != '?' && x != '!' {
@@ -626,4 +650,55 @@ impl AppState {
             self.git_scroll = self.git_selected.saturating_sub(visible_height - 1);
         }
     }
+}
+
+/// Unescape a C-style quoted git path (e.g. `"file\tname"` → `file<tab>name`).
+/// Handles `\t`, `\n`, `\\`, `\"`, and `\NNN` octal escapes.
+fn unescape_git_path(s: &str) -> String {
+    let s_bytes = s.as_bytes();
+    let mut result = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s_bytes.len() {
+        if s_bytes[i] == b'\\' && i + 1 < s_bytes.len() {
+            match s_bytes[i + 1] {
+                b't' => {
+                    result.push(b'\t');
+                    i += 2;
+                }
+                b'n' => {
+                    result.push(b'\n');
+                    i += 2;
+                }
+                b'\\' => {
+                    result.push(b'\\');
+                    i += 2;
+                }
+                b'"' => {
+                    result.push(b'"');
+                    i += 2;
+                }
+                d1 @ b'0'..=b'7' => {
+                    let mut octal = (d1 - b'0') as u32;
+                    i += 2;
+                    for _ in 0..2 {
+                        if i < s_bytes.len() && s_bytes[i] >= b'0' && s_bytes[i] <= b'7' {
+                            octal = octal * 8 + (s_bytes[i] - b'0') as u32;
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    result.push(octal as u8);
+                }
+                _ => {
+                    result.push(b'\\');
+                    i += 1;
+                }
+            }
+        } else {
+            result.push(s_bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&result).to_string()
 }

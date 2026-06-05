@@ -36,7 +36,7 @@ fn main() -> io::Result<()> {
             println!("Keys:");
             println!("  \u{2191}\u{2192}/j/k  Move / scroll");
             println!("  Enter/l      Open directory or file");
-            println!("  b            Parent directory");
+            println!("  Esc          Parent directory");
             println!("  e            Edit file in $EDITOR");
             println!("  q            Quit / exit viewer");
             println!("  f            File name search");
