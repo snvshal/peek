@@ -55,7 +55,7 @@ fn render_path(frame: &mut Frame, area: Rect, state: &AppState) {
     let path_str = state.current_path.to_string_lossy().to_string();
     let mut spans = vec![Span::styled(path_str, Style::new().fg(Color::Cyan).bold())];
 
-    if let Some(branch) = state.get_git_branch() {
+    if let Some(branch) = state.git_branch.as_ref() {
         spans.push(Span::raw(" ["));
         spans.push(Span::styled(branch, Style::new().fg(Color::Yellow).bold()));
         spans.push(Span::raw("]"));
@@ -164,7 +164,9 @@ fn render_browse_help(frame: &mut Frame, area: Rect, state: &AppState) {
     if can_edit {
         shortcuts.push(("e", "Edit"));
     }
-    shortcuts.push(("g", "Git"));
+    if state.is_git_repo {
+        shortcuts.push(("g", "Git"));
+    }
     shortcuts.push(("f", "Find File"));
     shortcuts.push(("/", "Find Text"));
     shortcuts.push(("q", "Quit"));
@@ -376,16 +378,17 @@ fn render_view_header(frame: &mut Frame, area: Rect, state: &AppState) {
     } else {
         let mut spans = vec![Span::styled(path_str, Style::new().fg(Color::Cyan).bold())];
         if state.view_diff_state != ViewDiffState::Normal {
-            if let Some(branch) = state.get_git_branch() {
+            if let Some(branch) = state.git_branch.as_ref() {
                 spans.push(Span::raw(" ["));
                 spans.push(Span::styled(branch, Style::new().fg(Color::Yellow).bold()));
                 spans.push(Span::raw("]"));
             }
             if let Some(status) = &state.view_file_status {
                 let status_color = match status.as_str() {
-                    "Staged" => Color::Green,
-                    "Unstaged" => Color::Yellow,
-                    "Untracked" => Color::Magenta,
+                    s if s.starts_with("Staged") => Color::Green,
+                    s if s.starts_with("Unstaged") => Color::Yellow,
+                    s if s.starts_with("Untracked") => Color::Magenta,
+                    "No Changes" => Color::DarkGray,
                     _ => Color::Reset,
                 };
                 spans.push(Span::raw(" ["));
@@ -635,6 +638,10 @@ fn render_view_help(frame: &mut Frame, area: Rect, state: &AppState) {
         shortcuts.push(("Alt+w", "Ww"));
         shortcuts.push(("Esc", "Cancel"));
     } else {
+        let is_all_diff = state
+            .view_file_status
+            .as_ref()
+            .is_some_and(|s| s.ends_with("(All)"));
         let g_label = if state.view_from_git {
             if state.view_diff_state != ViewDiffState::Normal {
                 "Show File"
@@ -672,10 +679,12 @@ fn render_view_help(frame: &mut Frame, area: Rect, state: &AppState) {
         };
 
         shortcuts.push(("↑↓", "Scroll"));
-        if state.view_diff_state == ViewDiffState::Normal {
+        if !is_all_diff {
             shortcuts.push(("e", "Edit"));
         }
-        shortcuts.push(("g", g_label));
+        if state.is_git_repo && !is_all_diff {
+            shortcuts.push(("g", g_label));
+        }
         if state.view_diff_state == ViewDiffState::Normal {
             shortcuts.push(("/", "Search"));
         }
@@ -698,9 +707,9 @@ fn render_git_status(frame: &mut Frame, state: &mut AppState) {
     // Render Git Header
     let mut header_spans = vec![
         Span::styled("Git Changes: ", Style::new().fg(Color::Cyan).bold()),
-        Span::raw(state.current_path.to_string_lossy().to_string()),
+        Span::raw(state.root_path.to_string_lossy().to_string()),
     ];
-    if let Some(branch) = state.get_git_branch() {
+    if let Some(branch) = state.git_branch.as_ref() {
         header_spans.push(Span::raw(" ["));
         header_spans.push(Span::styled(branch, Style::new().fg(Color::Yellow).bold()));
         header_spans.push(Span::raw("]"));
@@ -725,14 +734,21 @@ fn render_git_status(frame: &mut Frame, state: &mut AppState) {
 
         let items: Vec<ListItem> = iter
             .map(|(i, entry)| {
+                let is_selected = i == state.git_selected;
                 if entry.is_header {
-                    let header_style = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+                    let header_style = if is_selected {
+                        Style::new()
+                            .fg(Color::Black)
+                            .bg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                    };
                     ListItem::new(Line::from(Span::styled(
                         format!("--- {} ---", entry.display_path),
                         header_style,
                     )))
                 } else {
-                    let is_selected = i == state.git_selected;
                     let prefix = if is_selected { ">" } else { " " };
 
                     let status_color = match entry.category {

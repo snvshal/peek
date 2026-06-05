@@ -89,11 +89,14 @@ pub struct AppState {
     pub view_has_staged: bool,
     pub view_has_unstaged: bool,
     pub view_is_untracked: bool,
+    pub is_git_repo: bool,
+    pub git_branch: Option<String>,
 }
 
 impl AppState {
     pub fn new(path: PathBuf) -> Self {
         let root = path.clone();
+        let is_git = Self::check_is_git_repo(&root);
         Self {
             root_path: root,
             current_path: path,
@@ -127,6 +130,20 @@ impl AppState {
             view_has_staged: false,
             view_has_unstaged: false,
             view_is_untracked: false,
+            is_git_repo: is_git,
+            git_branch: None,
+        }
+    }
+
+    fn check_is_git_repo(path: &PathBuf) -> bool {
+        let output = Command::new("git")
+            .args(["rev-parse", "--show-toplevel"])
+            .current_dir(path)
+            .output();
+        if let Ok(out) = output {
+            out.status.success()
+        } else {
+            false
         }
     }
 
@@ -135,17 +152,28 @@ impl AppState {
     }
 
     pub fn up(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
         if self.selected_index > 0 {
             self.selected_index -= 1;
             if self.selected_index < self.scroll_offset {
                 self.scroll_offset = self.selected_index;
             }
+        } else {
+            self.selected_index = self.entries.len() - 1;
+            self.scroll_offset = self.selected_index;
         }
     }
 
     pub fn down(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
         if self.selected_index + 1 < self.entries.len() {
             self.selected_index += 1;
+        } else {
+            self.selected_index = 0;
         }
     }
 
@@ -201,6 +229,12 @@ impl AppState {
             self.selected_index = self.entries.len().saturating_sub(1);
         }
         self.error_message = None;
+        self.is_git_repo = Self::check_is_git_repo(&self.current_path);
+        self.git_branch = if self.is_git_repo {
+            self.get_git_branch()
+        } else {
+            None
+        };
         Ok(())
     }
 
@@ -351,14 +385,24 @@ impl AppState {
     }
 
     pub fn search_up(&mut self) {
+        if self.search_results.is_empty() {
+            return;
+        }
         if self.search_selected > 0 {
             self.search_selected -= 1;
+        } else {
+            self.search_selected = self.search_results.len() - 1;
         }
     }
 
     pub fn search_down(&mut self) {
+        if self.search_results.is_empty() {
+            return;
+        }
         if self.search_selected + 1 < self.search_results.len() {
             self.search_selected += 1;
+        } else {
+            self.search_selected = 0;
         }
     }
 
@@ -550,24 +594,24 @@ impl AppState {
     }
 
     pub fn git_up(&mut self) {
-        let mut idx = self.git_selected;
-        while idx > 0 {
-            idx -= 1;
-            if !self.git_entries[idx].is_header {
-                self.git_selected = idx;
-                break;
-            }
+        if self.git_entries.is_empty() {
+            return;
+        }
+        if self.git_selected > 0 {
+            self.git_selected -= 1;
+        } else {
+            self.git_selected = self.git_entries.len() - 1;
         }
     }
 
     pub fn git_down(&mut self) {
-        let mut idx = self.git_selected;
-        while idx + 1 < self.git_entries.len() {
-            idx += 1;
-            if !self.git_entries[idx].is_header {
-                self.git_selected = idx;
-                break;
-            }
+        if self.git_entries.is_empty() {
+            return;
+        }
+        if self.git_selected + 1 < self.git_entries.len() {
+            self.git_selected += 1;
+        } else {
+            self.git_selected = 0;
         }
     }
 
