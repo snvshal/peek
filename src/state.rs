@@ -76,7 +76,7 @@ pub struct AppState {
     pub search_results: Vec<SearchResult>,
     pub search_selected: usize,
     pub search_scroll: usize,
-    pub search_match_lines: Vec<usize>,
+    pub search_matches: Vec<(usize, usize)>,
     pub search_current_match: usize,
     pub case_sensitive: bool,
     pub whole_word: bool,
@@ -117,7 +117,7 @@ impl AppState {
             search_results: Vec::new(),
             search_selected: 0,
             search_scroll: 0,
-            search_match_lines: Vec::new(),
+            search_matches: Vec::new(),
             search_current_match: 0,
             case_sensitive: false,
             whole_word: false,
@@ -302,7 +302,7 @@ impl AppState {
     pub fn enter_infile_search(&mut self) {
         self.search_mode = SearchMode::InFile;
         self.search_query = String::new();
-        self.search_match_lines = Vec::new();
+        self.search_matches = Vec::new();
         self.search_current_match = 0;
         self.case_sensitive = false;
         self.whole_word = false;
@@ -314,7 +314,7 @@ impl AppState {
         self.search_results = Vec::new();
         self.search_selected = 0;
         self.search_scroll = 0;
-        self.search_match_lines = Vec::new();
+        self.search_matches = Vec::new();
         self.search_current_match = 0;
         self.case_sensitive = false;
         self.whole_word = false;
@@ -346,7 +346,7 @@ impl AppState {
     }
 
     pub fn update_infile_search(&mut self) {
-        self.search_match_lines.clear();
+        self.search_matches.clear();
         self.search_current_match = 0;
         if self.search_query.is_empty() {
             return;
@@ -356,53 +356,49 @@ impl AppState {
         } else {
             self.search_query.to_lowercase().chars().collect()
         };
-        for (i, line) in self.view_content.lines().enumerate() {
-            let haystack_chars: Vec<char> = if self.case_sensitive {
+        let query_len = query_chars.len();
+        for (line_idx, line) in self.view_content.lines().enumerate() {
+            let haystack: Vec<char> = if self.case_sensitive {
                 line.chars().collect()
             } else {
                 line.to_lowercase().chars().collect()
             };
-            if let Some(pos) = haystack_chars
-                .windows(query_chars.len())
-                .position(|w| w == query_chars)
-            {
-                if self.whole_word {
-                    let is_word = |&c: &char| c.is_alphanumeric() || c == '_';
-                    let before_ok = pos == 0 || !is_word(&haystack_chars[pos - 1]);
-                    let after_ok = pos + query_chars.len() >= haystack_chars.len()
-                        || !is_word(&haystack_chars[pos + query_chars.len()]);
-                    if before_ok && after_ok {
-                        self.search_match_lines.push(i);
+            let mut start = 0;
+            while start + query_len <= haystack.len() {
+                if haystack[start..start + query_len] == query_chars[..] {
+                    if !self.whole_word || is_word_boundary(&haystack, start, query_len) {
+                        self.search_matches.push((line_idx, start));
                     }
+                    start += 1;
                 } else {
-                    self.search_match_lines.push(i);
+                    start += 1;
                 }
             }
         }
-        if !self.search_match_lines.is_empty() {
+        if !self.search_matches.is_empty() {
             self.search_current_match = 0;
-            self.view_scroll = self.search_match_lines[0];
+            self.view_scroll = self.search_matches[0].0;
         }
     }
 
     pub fn next_infile_match(&mut self) {
-        if self.search_match_lines.is_empty() {
+        if self.search_matches.is_empty() {
             return;
         }
-        self.search_current_match = (self.search_current_match + 1) % self.search_match_lines.len();
-        self.view_scroll = self.search_match_lines[self.search_current_match];
+        self.search_current_match = (self.search_current_match + 1) % self.search_matches.len();
+        self.view_scroll = self.search_matches[self.search_current_match].0;
     }
 
     pub fn prev_infile_match(&mut self) {
-        if self.search_match_lines.is_empty() {
+        if self.search_matches.is_empty() {
             return;
         }
         self.search_current_match = if self.search_current_match == 0 {
-            self.search_match_lines.len() - 1
+            self.search_matches.len() - 1
         } else {
             self.search_current_match - 1
         };
-        self.view_scroll = self.search_match_lines[self.search_current_match];
+        self.view_scroll = self.search_matches[self.search_current_match].0;
     }
 
     pub fn search_up(&mut self) {
@@ -650,6 +646,13 @@ impl AppState {
             self.git_scroll = self.git_selected.saturating_sub(visible_height - 1);
         }
     }
+}
+
+fn is_word_boundary(chars: &[char], pos: usize, len: usize) -> bool {
+    let is_word = |&c: &char| c.is_alphanumeric() || c == '_';
+    let before_ok = pos == 0 || !is_word(&chars[pos - 1]);
+    let after_ok = pos + len >= chars.len() || !is_word(&chars[pos + len]);
+    before_ok && after_ok
 }
 
 /// Unescape a C-style quoted git path (e.g. `"file\tname"` → `file<tab>name`).

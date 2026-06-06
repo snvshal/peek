@@ -332,7 +332,7 @@ fn render_view_header(frame: &mut Frame, area: Rect, state: &AppState) {
     let path_str = state.view_path.to_string_lossy().to_string();
 
     if state.search_mode == SearchMode::InFile {
-        let total = state.search_match_lines.len();
+        let total = state.search_matches.len();
         let current = if total > 0 {
             state.search_current_match + 1
         } else {
@@ -405,6 +405,7 @@ fn highlight_text<'a>(
     query: &str,
     case_sensitive: bool,
     whole_word: bool,
+    current_match_pos: Option<usize>,
 ) -> Vec<Span<'a>> {
     if query.is_empty() {
         return vec![Span::raw(text)];
@@ -447,10 +448,21 @@ fn highlight_text<'a>(
             if abs_start > pos {
                 spans.push(Span::raw(&text[pos..abs_start]));
             }
-            spans.push(Span::styled(
-                &text[abs_start..abs_end],
-                Style::new().bg(Color::Yellow).fg(Color::Black),
-            ));
+            let is_current = current_match_pos.is_some_and(|p| p == i);
+            if is_current {
+                spans.push(Span::styled(
+                    &text[abs_start..abs_end],
+                    Style::new()
+                        .bg(Color::Yellow)
+                        .fg(Color::Black)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                spans.push(Span::styled(
+                    &text[abs_start..abs_end],
+                    Style::new().bg(Color::Yellow).fg(Color::Black),
+                ));
+            }
             pos = abs_end;
             i += query_chars.len();
             continue;
@@ -538,6 +550,7 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
         line_number: usize,
         text: &'a str,
         show_number: bool,
+        char_offset: usize,
     }
 
     let mut visual_lines: Vec<VisualLine> = Vec::new();
@@ -551,10 +564,12 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
                 line_number: num,
                 text: display,
                 show_number: true,
+                char_offset: 0,
             });
         } else {
             let mut remaining = display;
             let mut first = true;
+            let mut char_offset = 0;
             while !remaining.is_empty() {
                 let split = remaining
                     .char_indices()
@@ -566,7 +581,9 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
                     line_number: num,
                     text: chunk,
                     show_number: first,
+                    char_offset,
                 });
+                char_offset += chunk.chars().count();
                 first = false;
                 remaining = &remaining[split..];
             }
@@ -585,6 +602,15 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
     let should_highlight =
         state.search_mode == SearchMode::InFile && !state.search_query.is_empty();
 
+    let current_match = if should_highlight {
+        state
+            .search_matches
+            .get(state.search_current_match)
+            .copied()
+    } else {
+        None
+    };
+
     let items: Vec<ListItem> = visual_lines
         .into_iter()
         .skip(clamped_scroll)
@@ -597,11 +623,19 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
             };
             let mut spans = vec![Span::styled(prefix, Style::new().fg(Color::DarkGray))];
             if should_highlight {
+                let current_match_pos = current_match.and_then(|(match_line, match_char)| {
+                    if vl.line_number.saturating_sub(1) == match_line {
+                        Some(match_char.saturating_sub(vl.char_offset))
+                    } else {
+                        None
+                    }
+                });
                 spans.extend(highlight_text(
                     vl.text,
                     &state.search_query,
                     state.case_sensitive,
                     state.whole_word,
+                    current_match_pos,
                 ));
             } else {
                 spans.push(Span::raw(vl.text));
@@ -689,6 +723,7 @@ fn render_view_help(frame: &mut Frame, area: Rect, state: &AppState) {
             shortcuts.push(("/", "Search"));
         }
         shortcuts.push(("Esc", "Exit"));
+        shortcuts.push(("q", "Quit"));
     }
 
     render_help_line(frame, area, &shortcuts);
@@ -792,6 +827,11 @@ fn render_git_status(frame: &mut Frame, state: &mut AppState) {
     render_help_line(
         frame,
         chunks[2],
-        &[("↑↓", "Move"), ("Enter", "Diff"), ("g", "Exit")],
+        &[
+            ("↑↓", "Move"),
+            ("Enter", "Diff"),
+            ("g", "Exit"),
+            ("q", "Quit"),
+        ],
     );
 }

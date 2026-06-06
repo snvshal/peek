@@ -176,7 +176,9 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             }
             Action::ActivateSearch => match state.mode {
                 Mode::Browse => state.enter_file_search(),
-                Mode::View => state.enter_infile_search(),
+                Mode::View if state.view_diff_state == ViewDiffState::Normal => {
+                    state.enter_infile_search()
+                }
                 _ => {}
             },
             Action::RepoSearch => {
