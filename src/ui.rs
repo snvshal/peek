@@ -486,12 +486,35 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
         let content_width = area.width as usize;
         struct VisualLine<'a> {
             text: &'a str,
+            style: Style,
         }
+
+        fn line_diff_style(text: &str) -> Style {
+            if text.starts_with('+') && !text.starts_with("+++") {
+                Style::new().fg(Color::Green)
+            } else if text.starts_with('-') && !text.starts_with("---") {
+                Style::new().fg(Color::Red)
+            } else if text.starts_with("@@") {
+                Style::new().fg(Color::Cyan)
+            } else if text.starts_with("diff ")
+                || text.starts_with("index ")
+                || text.contains("changes in Git")
+            {
+                Style::new().fg(Color::DarkGray)
+            } else {
+                Style::new().fg(Color::Reset)
+            }
+        }
+
         let mut visual_lines: Vec<VisualLine> = Vec::new();
         for line in state.view_content.lines() {
             let display = if line.is_empty() { " " } else { line };
+            let base_style = line_diff_style(display);
             if content_width == 0 || display.len() <= content_width {
-                visual_lines.push(VisualLine { text: display });
+                visual_lines.push(VisualLine {
+                    text: display,
+                    style: base_style,
+                });
             } else {
                 let mut remaining = display;
                 while !remaining.is_empty() {
@@ -501,7 +524,10 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
                         .map(|(idx, _)| idx)
                         .unwrap_or(remaining.len());
                     let chunk = &remaining[..split];
-                    visual_lines.push(VisualLine { text: chunk });
+                    visual_lines.push(VisualLine {
+                        text: chunk,
+                        style: base_style,
+                    });
                     remaining = &remaining[split..];
                 }
             }
@@ -519,23 +545,7 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &AppState) {
             .into_iter()
             .skip(clamped_scroll)
             .take(visible_height)
-            .map(|vl| {
-                let style = if vl.text.starts_with('+') && !vl.text.starts_with("+++") {
-                    Style::new().fg(Color::Green)
-                } else if vl.text.starts_with('-') && !vl.text.starts_with("---") {
-                    Style::new().fg(Color::Red)
-                } else if vl.text.starts_with("@@") {
-                    Style::new().fg(Color::Cyan)
-                } else if vl.text.starts_with("diff ")
-                    || vl.text.starts_with("index ")
-                    || vl.text.contains("changes in Git")
-                {
-                    Style::new().fg(Color::DarkGray)
-                } else {
-                    Style::new().fg(Color::Reset)
-                };
-                ListItem::new(Line::from(Span::styled(vl.text, style)))
-            })
+            .map(|vl| ListItem::new(Line::from(Span::styled(vl.text, vl.style))))
             .collect();
 
         let list = List::new(items);
