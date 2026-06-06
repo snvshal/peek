@@ -519,7 +519,7 @@ fn handle_git_open(state: &mut AppState) -> io::Result<()> {
 
         match output {
             Ok(out) => {
-                if !out.status.success() {
+                if out.status.code().is_some_and(|c| c > 1) {
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     state.error_message = Some(format!("git diff failed: {}", stderr));
                     return Ok(());
@@ -588,7 +588,7 @@ fn handle_git_open(state: &mut AppState) -> io::Result<()> {
 
     match output {
         Ok(out) => {
-            if !out.status.success() {
+            if out.status.code().is_some_and(|c| c > 1) {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 state.error_message = Some(format!("git diff failed: {}", stderr));
                 return Ok(());
