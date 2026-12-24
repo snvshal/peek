@@ -25,11 +25,14 @@ pub fn read_directory(path: &Path) -> std::io::Result<Vec<FileEntry>> {
             false
         };
 
+        let size = if is_dir { 0 } else { sym_meta.len() };
+
         entries.push(FileEntry {
             name,
             is_dir,
             is_symlink,
             is_executable,
+            size,
         });
     }
 

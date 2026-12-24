@@ -1,0 +1,618 @@
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use unicode_width::UnicodeWidthChar;
+
+pub const MAX_EDIT_SIZE: usize = 1024 * 1024; // 1 MB
+const MAX_UNDO: usize = 200;
+const MAX_UNDO_BYTES: usize = 8 * 1024 * 1024; // 8 MB cap across undo snapshots
+pub const TAB_WIDTH: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineEnding {
+    Lf,
+    CrLf,
+}
+
+impl LineEnding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LineEnding::Lf => "\n",
+            LineEnding::CrLf => "\r\n",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LineEnding::Lf => "LF",
+            LineEnding::CrLf => "CRLF",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum BufferError {
+    Binary,
+    InvalidUtf8,
+    TooLarge(u64),
+    Io(io::Error),
+}
+
+impl fmt::Display for BufferError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BufferError::Binary => {
+                write!(f, "Cannot edit binary file — press E for external editor")
+            }
+            BufferError::InvalidUtf8 => {
+                write!(f, "Non-UTF-8 file — press E for external editor")
+            }
+            BufferError::TooLarge(bytes) => write!(
+                f,
+                "File too large ({:.1} MB > 1.0 MB) — press E for external editor",
+                *bytes as f64 / (1024.0 * 1024.0)
+            ),
+            BufferError::Io(e) => write!(f, "Cannot open file: {}", e),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Snapshot {
+    lines: Vec<String>,
+    cursor_line: usize,
+    cursor_col: usize,
+    revision: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    InsertChar,
+    Backspace,
+    Other,
+}
+
+pub struct TextBuffer {
+    pub path: PathBuf,
+    pub lines: Vec<String>,
+    pub cursor_line: usize,
+    pub cursor_col: usize,
+    pub scroll_row: usize,
+    pub scroll_col: usize,
+    pub line_ending: LineEnding,
+    pub trailing_newline: bool,
+    pub dirty: bool,
+    pub confirm_exit: bool,
+    pub status_message: Option<String>,
+    undo_stack: Vec<Snapshot>,
+    redo_stack: Vec<Snapshot>,
+    last_edit: EditKind,
+    next_revision: usize,
+    current_revision: usize,
+    saved_revision: usize,
+}
+
+impl TextBuffer {
+    pub fn from_file(path: &Path) -> Result<Self, BufferError> {
+        let meta = fs::metadata(path).map_err(BufferError::Io)?;
+        if meta.len() > MAX_EDIT_SIZE as u64 {
+            return Err(BufferError::TooLarge(meta.len()));
+        }
+
+        let data = fs::read(path).map_err(BufferError::Io)?;
+        if data.contains(&0) {
+            return Err(BufferError::Binary);
+        }
+
+        let content = std::str::from_utf8(&data).map_err(|_| BufferError::InvalidUtf8)?;
+        Ok(Self::from_str_with_path(path.to_path_buf(), content))
+    }
+
+    pub fn from_str_with_path(path: PathBuf, content: &str) -> Self {
+        let line_ending = if content.contains("\r\n") {
+            LineEnding::CrLf
+        } else {
+            LineEnding::Lf
+        };
+        let trailing_newline = content.ends_with('\n');
+
+        let mut lines: Vec<String> = if content.is_empty() {
+            vec![String::new()]
+        } else {
+            content
+                .split('\n')
+                .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+                .collect()
+        };
+
+        if trailing_newline && lines.len() > 1 && lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+
+        Self {
+            path,
+            lines,
+            cursor_line: 0,
+            cursor_col: 0,
+            scroll_row: 0,
+            scroll_col: 0,
+            line_ending,
+            trailing_newline,
+            dirty: false,
+            confirm_exit: false,
+            status_message: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_edit: EditKind::Other,
+            next_revision: 1,
+            current_revision: 0,
+            saved_revision: 0,
+        }
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn current_line_len(&self) -> usize {
+        self.lines
+            .get(self.cursor_line)
+            .map(|l| l.chars().count())
+            .unwrap_or(0)
+    }
+
+    pub fn to_file_string(&self) -> String {
+        let mut out = self.lines.join(self.line_ending.as_str());
+        if self.trailing_newline {
+            out.push_str(self.line_ending.as_str());
+        }
+        out
+    }
+
+    pub fn save(&mut self) -> io::Result<()> {
+        let content = self.to_file_string();
+        // Follow symlinks so atomic rename writes through the link instead of replacing it.
+        let target_path =
+            if fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink()) {
+                fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone())
+            } else {
+                self.path.clone()
+            };
+        let orig_perms = fs::metadata(&target_path).ok().map(|m| m.permissions());
+
+        let parent = target_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = target_path
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let tmp_path = parent.join(format!(".{}.peek.{}.tmp", file_name, std::process::id()));
+
+        if let Err(e) = fs::write(&tmp_path, content) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Some(perms) = orig_perms {
+            let _ = fs::set_permissions(&tmp_path, perms);
+        }
+        if let Err(e) = fs::rename(&tmp_path, &target_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+
+        self.saved_revision = self.current_revision;
+        self.dirty = false;
+        self.confirm_exit = false;
+        self.last_edit = EditKind::Other;
+        self.status_message = Some("Saved".to_string());
+        Ok(())
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            lines: self.lines.clone(),
+            cursor_line: self.cursor_line,
+            cursor_col: self.cursor_col,
+            revision: self.current_revision,
+        }
+    }
+
+    fn snapshot_bytes(snap: &Snapshot) -> usize {
+        snap.lines.iter().map(|l| l.len() + 24).sum()
+    }
+
+    fn push_undo(&mut self, kind: EditKind, force: bool) {
+        let should_push = force || kind == EditKind::Other || kind != self.last_edit;
+        if should_push {
+            self.undo_stack.push(self.snapshot());
+            let mut total_bytes: usize = self.undo_stack.iter().map(Self::snapshot_bytes).sum();
+            while self.undo_stack.len() > 1
+                && (self.undo_stack.len() > MAX_UNDO || total_bytes > MAX_UNDO_BYTES)
+            {
+                let removed = self.undo_stack.remove(0);
+                total_bytes = total_bytes.saturating_sub(Self::snapshot_bytes(&removed));
+            }
+        }
+        self.redo_stack.clear();
+        self.last_edit = kind;
+        self.current_revision = self.next_revision;
+        self.next_revision += 1;
+        self.dirty = self.current_revision != self.saved_revision;
+        self.status_message = None;
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(self.snapshot());
+        self.lines = prev.lines;
+        self.cursor_line = prev.cursor_line.min(self.lines.len().saturating_sub(1));
+        self.cursor_col = prev.cursor_col.min(self.current_line_len());
+        self.current_revision = prev.revision;
+        self.dirty = self.current_revision != self.saved_revision;
+        self.last_edit = EditKind::Other;
+        self.confirm_exit = false;
+        self.status_message = Some("Undone".to_string());
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(self.snapshot());
+        self.lines = next.lines;
+        self.cursor_line = next.cursor_line.min(self.lines.len().saturating_sub(1));
+        self.cursor_col = next.cursor_col.min(self.current_line_len());
+        self.current_revision = next.revision;
+        self.dirty = self.current_revision != self.saved_revision;
+        self.last_edit = EditKind::Other;
+        self.confirm_exit = false;
+        self.status_message = Some("Redone".to_string());
+        true
+    }
+
+    pub fn insert_char(&mut self, c: char) {
+        let break_coalesce = c.is_whitespace() || self.last_edit != EditKind::InsertChar;
+        self.push_undo(EditKind::InsertChar, break_coalesce);
+        let line = &mut self.lines[self.cursor_line];
+        let byte_idx = char_to_byte(line, self.cursor_col);
+        line.insert(byte_idx, c);
+        self.cursor_col += 1;
+    }
+
+    pub fn insert_tab(&mut self) {
+        self.push_undo(EditKind::Other, true);
+        let line = &mut self.lines[self.cursor_line];
+        let byte_idx = char_to_byte(line, self.cursor_col);
+        let spaces = " ".repeat(TAB_WIDTH);
+        line.insert_str(byte_idx, &spaces);
+        self.cursor_col += TAB_WIDTH;
+    }
+
+    pub fn insert_newline(&mut self) {
+        self.push_undo(EditKind::Other, true);
+        let indent: String = self.lines[self.cursor_line]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let line = &mut self.lines[self.cursor_line];
+        let byte_idx = char_to_byte(line, self.cursor_col);
+        let tail = line.split_off(byte_idx);
+        let new_line = format!("{}{}", indent, tail);
+        let new_col = indent.chars().count();
+        self.cursor_line += 1;
+        self.lines.insert(self.cursor_line, new_line);
+        self.cursor_col = new_col;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor_col > 0 {
+            self.push_undo(EditKind::Backspace, self.last_edit != EditKind::Backspace);
+            let line = &mut self.lines[self.cursor_line];
+            let start = char_to_byte(line, self.cursor_col - 1);
+            let end = char_to_byte(line, self.cursor_col);
+            line.replace_range(start..end, "");
+            self.cursor_col -= 1;
+        } else if self.cursor_line > 0 {
+            self.push_undo(EditKind::Other, true);
+            let current = self.lines.remove(self.cursor_line);
+            self.cursor_line -= 1;
+            let prev = &mut self.lines[self.cursor_line];
+            let new_col = prev.chars().count();
+            prev.push_str(&current);
+            self.cursor_col = new_col;
+        }
+    }
+
+    pub fn delete(&mut self) {
+        let len = self.current_line_len();
+        if self.cursor_col < len {
+            self.push_undo(EditKind::Other, true);
+            let line = &mut self.lines[self.cursor_line];
+            let start = char_to_byte(line, self.cursor_col);
+            let end = char_to_byte(line, self.cursor_col + 1);
+            line.replace_range(start..end, "");
+        } else if self.cursor_line + 1 < self.lines.len() {
+            self.push_undo(EditKind::Other, true);
+            let next = self.lines.remove(self.cursor_line + 1);
+            self.lines[self.cursor_line].push_str(&next);
+        }
+    }
+
+    pub fn move_left(&mut self) {
+        self.last_edit = EditKind::Other;
+        if self.cursor_col > 0 {
+            self.cursor_col -= 1;
+        } else if self.cursor_line > 0 {
+            self.cursor_line -= 1;
+            self.cursor_col = self.current_line_len();
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        self.last_edit = EditKind::Other;
+        let len = self.current_line_len();
+        if self.cursor_col < len {
+            self.cursor_col += 1;
+        } else if self.cursor_line + 1 < self.lines.len() {
+            self.cursor_line += 1;
+            self.cursor_col = 0;
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        self.last_edit = EditKind::Other;
+        if self.cursor_line > 0 {
+            self.cursor_line -= 1;
+            self.cursor_col = self.cursor_col.min(self.current_line_len());
+        }
+    }
+
+    pub fn move_down(&mut self) {
+        self.last_edit = EditKind::Other;
+        if self.cursor_line + 1 < self.lines.len() {
+            self.cursor_line += 1;
+            self.cursor_col = self.cursor_col.min(self.current_line_len());
+        }
+    }
+
+    pub fn move_home(&mut self) {
+        self.last_edit = EditKind::Other;
+        let first_non_ws = self.lines[self.cursor_line]
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .count();
+        if self.cursor_col == first_non_ws || first_non_ws == self.current_line_len() {
+            self.cursor_col = 0;
+        } else {
+            self.cursor_col = first_non_ws;
+        }
+    }
+
+    pub fn move_end(&mut self) {
+        self.last_edit = EditKind::Other;
+        self.cursor_col = self.current_line_len();
+    }
+
+    pub fn move_page_up(&mut self, page_height: usize) {
+        self.last_edit = EditKind::Other;
+        let step = page_height.saturating_sub(2).max(1);
+        self.cursor_line = self.cursor_line.saturating_sub(step);
+        self.cursor_col = self.cursor_col.min(self.current_line_len());
+    }
+
+    pub fn move_page_down(&mut self, page_height: usize) {
+        self.last_edit = EditKind::Other;
+        let step = page_height.saturating_sub(2).max(1);
+        self.cursor_line = (self.cursor_line + step).min(self.lines.len().saturating_sub(1));
+        self.cursor_col = self.cursor_col.min(self.current_line_len());
+    }
+
+    pub fn move_word_left(&mut self) {
+        self.last_edit = EditKind::Other;
+        if self.cursor_col == 0 {
+            if self.cursor_line > 0 {
+                self.cursor_line -= 1;
+                self.cursor_col = self.current_line_len();
+            }
+            return;
+        }
+        let chars: Vec<char> = self.lines[self.cursor_line].chars().collect();
+        let mut i = self.cursor_col.min(chars.len());
+        while i > 0 && chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        if i > 0 {
+            let target_word = is_word_char(chars[i - 1]);
+            while i > 0
+                && !chars[i - 1].is_whitespace()
+                && is_word_char(chars[i - 1]) == target_word
+            {
+                i -= 1;
+            }
+        }
+        self.cursor_col = i;
+    }
+
+    pub fn move_word_right(&mut self) {
+        self.last_edit = EditKind::Other;
+        let chars: Vec<char> = self.lines[self.cursor_line].chars().collect();
+        let len = chars.len();
+        if self.cursor_col >= len {
+            if self.cursor_line + 1 < self.lines.len() {
+                self.cursor_line += 1;
+                self.cursor_col = 0;
+            }
+            return;
+        }
+        let mut i = self.cursor_col;
+        if !chars[i].is_whitespace() {
+            let target_word = is_word_char(chars[i]);
+            while i < len && !chars[i].is_whitespace() && is_word_char(chars[i]) == target_word {
+                i += 1;
+            }
+        }
+        while i < len && chars[i].is_whitespace() {
+            i += 1;
+        }
+        self.cursor_col = i;
+    }
+
+    pub fn cursor_display_col(&self) -> usize {
+        self.lines
+            .get(self.cursor_line)
+            .map(|line| {
+                let mut col = 0usize;
+                for c in line.chars().take(self.cursor_col) {
+                    if c == '\t' {
+                        col += TAB_WIDTH - (col % TAB_WIDTH);
+                    } else {
+                        col += c.width().unwrap_or(0);
+                    }
+                }
+                col
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn ensure_cursor_visible(&mut self, visible_rows: usize, visible_cols: usize) {
+        if visible_rows > 0 {
+            if self.cursor_line < self.scroll_row {
+                self.scroll_row = self.cursor_line;
+            } else if self.cursor_line >= self.scroll_row + visible_rows {
+                self.scroll_row = self.cursor_line.saturating_sub(visible_rows - 1);
+            }
+        }
+        if visible_cols > 0 {
+            let dcol = self.cursor_display_col();
+            if dcol < self.scroll_col {
+                self.scroll_col = dcol;
+            } else if dcol >= self.scroll_col + visible_cols {
+                self.scroll_col = dcol.saturating_sub(visible_cols - 1);
+            }
+        }
+    }
+
+    pub fn jump_to_line(&mut self, line_idx: usize) {
+        self.cursor_line = line_idx.min(self.lines.len().saturating_sub(1));
+        self.cursor_col = 0;
+    }
+
+    pub fn jump_to_line_col(&mut self, line_idx: usize, col_idx: usize) {
+        self.cursor_line = line_idx.min(self.lines.len().saturating_sub(1));
+        self.cursor_col = col_idx.min(self.current_line_len());
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(idx, _)| idx)
+        .unwrap_or(s.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_lf_and_crlf() {
+        let lf = TextBuffer::from_str_with_path(PathBuf::from("a.txt"), "one\ntwo\n");
+        assert_eq!(lf.line_ending, LineEnding::Lf);
+        assert!(lf.trailing_newline);
+        assert_eq!(lf.lines, vec!["one", "two"]);
+        assert_eq!(lf.to_file_string(), "one\ntwo\n");
+
+        let crlf = TextBuffer::from_str_with_path(PathBuf::from("b.txt"), "one\r\ntwo");
+        assert_eq!(crlf.line_ending, LineEnding::CrLf);
+        assert!(!crlf.trailing_newline);
+        assert_eq!(crlf.lines, vec!["one", "two"]);
+        assert_eq!(crlf.to_file_string(), "one\r\ntwo");
+    }
+
+    #[test]
+    fn insert_utf8_newline_indent_and_join() {
+        let mut buf = TextBuffer::from_str_with_path(PathBuf::from("u.txt"), "    héllo");
+        buf.move_end();
+        buf.insert_char('!');
+        assert_eq!(buf.lines[0], "    héllo!");
+        buf.insert_newline();
+        assert_eq!(buf.lines, vec!["    héllo!", "    "]);
+        assert_eq!(buf.cursor_line, 1);
+        assert_eq!(buf.cursor_col, 4);
+        buf.cursor_col = 0;
+        buf.backspace();
+        assert_eq!(buf.lines, vec!["    héllo!    "]);
+        assert_eq!(buf.cursor_col, 10);
+    }
+
+    #[test]
+    fn undo_redo_and_dirty_tracking() {
+        let mut buf = TextBuffer::from_str_with_path(PathBuf::from("d.txt"), "");
+        assert!(!buf.dirty);
+        buf.insert_char('h');
+        buf.insert_char('i');
+        assert!(buf.dirty);
+        assert_eq!(buf.lines[0], "hi");
+
+        // Coalesced insert undoes back to clean saved state
+        assert!(buf.undo());
+        assert_eq!(buf.lines[0], "");
+        assert!(!buf.dirty);
+
+        assert!(buf.redo());
+        assert_eq!(buf.lines[0], "hi");
+        assert!(buf.dirty);
+    }
+
+    #[test]
+    fn smart_home_and_word_jumps() {
+        let mut buf = TextBuffer::from_str_with_path(PathBuf::from("w.txt"), "  foo bar_baz");
+        buf.move_end();
+        buf.move_word_left();
+        assert_eq!(buf.cursor_col, 6);
+        buf.move_word_left();
+        assert_eq!(buf.cursor_col, 2);
+        buf.move_word_right();
+        assert_eq!(buf.cursor_col, 6);
+        buf.move_home();
+        assert_eq!(buf.cursor_col, 2);
+        buf.move_home();
+        assert_eq!(buf.cursor_col, 0);
+    }
+
+    #[test]
+    fn delete_merges_lines() {
+        let mut buf = TextBuffer::from_str_with_path(PathBuf::from("m.txt"), "abc\ndef");
+        buf.move_end();
+        buf.delete();
+        assert_eq!(buf.lines, vec!["abcdef"]);
+        assert_eq!(buf.cursor_col, 3);
+    }
+
+    #[test]
+    fn tab_display_col_uses_tab_stops() {
+        let mut buf = TextBuffer::from_str_with_path(PathBuf::from("t.txt"), "\ta\tb");
+        buf.cursor_col = 0;
+        assert_eq!(buf.cursor_display_col(), 0);
+        buf.cursor_col = 1; // after leading '\t' -> col 4
+        assert_eq!(buf.cursor_display_col(), 4);
+        buf.cursor_col = 2; // after 'a' -> col 5
+        assert_eq!(buf.cursor_display_col(), 5);
+        buf.cursor_col = 3; // after second '\t' -> next tab stop col 8
+        assert_eq!(buf.cursor_display_col(), 8);
+    }
+}

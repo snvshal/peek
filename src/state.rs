@@ -6,6 +6,7 @@ use std::process::Command;
 pub enum Mode {
     Browse,
     View,
+    Edit,
     GitStatus,
 }
 
@@ -31,6 +32,7 @@ pub struct FileEntry {
     pub is_dir: bool,
     pub is_symlink: bool,
     pub is_executable: bool,
+    pub size: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +57,7 @@ pub struct GitEntry {
     pub status: String,
     pub is_header: bool,
     pub category: GitCategory,
+    pub count: usize,
 }
 
 pub struct AppState {
@@ -67,6 +70,12 @@ pub struct AppState {
     pub mode: Mode,
     pub view_content: String,
     pub view_scroll: usize,
+    pub view_max_scroll: usize,
+    pub view_pending_line: Option<usize>,
+    pub view_top_logical_line: usize,
+    pub view_wrap: bool,
+    pub view_hscroll: usize,
+    pub view_max_hscroll: usize,
     pub view_path: PathBuf,
     pub view_is_binary: bool,
     pub view_truncated: bool,
@@ -92,6 +101,11 @@ pub struct AppState {
     pub view_is_untracked: bool,
     pub is_git_repo: bool,
     pub git_branch: Option<String>,
+    pub edit_buffer: Option<crate::buffer::TextBuffer>,
+    pub edit_return_mode: Mode,
+    pub edit_viewport_height: usize,
+    pub goto_line_active: bool,
+    pub goto_line_query: String,
 }
 
 impl AppState {
@@ -108,6 +122,12 @@ impl AppState {
             mode: Mode::Browse,
             view_content: String::new(),
             view_scroll: 0,
+            view_max_scroll: 0,
+            view_pending_line: None,
+            view_top_logical_line: 0,
+            view_wrap: true,
+            view_hscroll: 0,
+            view_max_hscroll: 0,
             view_path: PathBuf::new(),
             view_is_binary: false,
             view_truncated: false,
@@ -133,6 +153,11 @@ impl AppState {
             view_is_untracked: false,
             is_git_repo: is_git,
             git_branch: None,
+            edit_buffer: None,
+            edit_return_mode: Mode::Browse,
+            edit_viewport_height: 20,
+            goto_line_active: false,
+            goto_line_query: String::new(),
         }
     }
 
@@ -186,6 +211,9 @@ impl AppState {
                 return;
             }
             let prev_dir = self.current_path.clone();
+            let prev_name = prev_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string());
             self.current_path = parent.to_path_buf();
             self.selected_index = 0;
             self.scroll_offset = 0;
@@ -193,6 +221,10 @@ impl AppState {
                 self.current_path = prev_dir;
                 let _ = self.refresh();
                 self.error_message = Some(format!("Cannot access parent: {}", e));
+            } else if let Some(name) = prev_name
+                && let Some(pos) = self.entries.iter().position(|e| e.name == name)
+            {
+                self.selected_index = pos;
             }
         }
     }
@@ -250,6 +282,11 @@ impl AppState {
         self.view_path = path;
         self.view_content = content;
         self.view_scroll = 0;
+        self.view_max_scroll = 0;
+        self.view_pending_line = None;
+        self.view_top_logical_line = 0;
+        self.view_hscroll = 0;
+        self.view_max_hscroll = 0;
         self.view_diff_state = diff_state;
         self.view_from_git = from_git;
         self.view_file_status = file_status;
@@ -266,7 +303,71 @@ impl AppState {
     }
 
     pub fn view_scroll_down(&mut self) {
-        self.view_scroll += 1;
+        if self.view_scroll < self.view_max_scroll {
+            self.view_scroll += 1;
+        }
+    }
+
+    pub fn view_scroll_up_by(&mut self, lines: usize) {
+        self.view_scroll = self.view_scroll.saturating_sub(lines);
+    }
+
+    pub fn view_scroll_down_by(&mut self, lines: usize) {
+        self.view_scroll = self
+            .view_scroll
+            .saturating_add(lines)
+            .min(self.view_max_scroll);
+    }
+
+    pub fn view_toggle_wrap(&mut self) {
+        self.view_wrap = !self.view_wrap;
+        if self.view_wrap {
+            self.view_hscroll = 0;
+            self.view_max_hscroll = 0;
+        }
+    }
+
+    pub fn view_pan_left(&mut self, cols: usize) {
+        if !self.view_wrap {
+            self.view_hscroll = self.view_hscroll.saturating_sub(cols);
+        }
+    }
+
+    pub fn view_pan_right(&mut self, cols: usize) {
+        if !self.view_wrap {
+            self.view_hscroll = self
+                .view_hscroll
+                .saturating_add(cols)
+                .min(self.view_max_hscroll);
+        }
+    }
+
+    pub fn up_by(&mut self, steps: usize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.selected_index = self.selected_index.saturating_sub(steps);
+    }
+
+    pub fn down_by(&mut self, steps: usize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.selected_index = (self.selected_index + steps).min(self.entries.len() - 1);
+    }
+
+    pub fn git_up_by(&mut self, steps: usize) {
+        if self.git_entries.is_empty() {
+            return;
+        }
+        self.git_selected = self.git_selected.saturating_sub(steps);
+    }
+
+    pub fn git_down_by(&mut self, steps: usize) {
+        if self.git_entries.is_empty() {
+            return;
+        }
+        self.git_selected = (self.git_selected + steps).min(self.git_entries.len() - 1);
     }
 
     pub fn toggle_case_sensitive(&mut self) {
@@ -377,7 +478,7 @@ impl AppState {
         }
         if !self.search_matches.is_empty() {
             self.search_current_match = 0;
-            self.view_scroll = self.search_matches[0].0;
+            self.view_pending_line = Some(self.search_matches[0].0);
         }
     }
 
@@ -386,7 +487,7 @@ impl AppState {
             return;
         }
         self.search_current_match = (self.search_current_match + 1) % self.search_matches.len();
-        self.view_scroll = self.search_matches[self.search_current_match].0;
+        self.view_pending_line = Some(self.search_matches[self.search_current_match].0);
     }
 
     pub fn prev_infile_match(&mut self) {
@@ -398,7 +499,7 @@ impl AppState {
         } else {
             self.search_current_match - 1
         };
-        self.view_scroll = self.search_matches[self.search_current_match].0;
+        self.view_pending_line = Some(self.search_matches[self.search_current_match].0);
     }
 
     pub fn search_up(&mut self) {
@@ -537,6 +638,7 @@ impl AppState {
                     status: x.to_string(),
                     is_header: false,
                     category: GitCategory::Staged,
+                    count: 0,
                 });
             }
 
@@ -548,6 +650,7 @@ impl AppState {
                     status: y.to_string(),
                     is_header: false,
                     category: GitCategory::Unstaged,
+                    count: 0,
                 });
             }
 
@@ -559,6 +662,7 @@ impl AppState {
                     status: "?".to_string(),
                     is_header: false,
                     category: GitCategory::Untracked,
+                    count: 0,
                 });
             }
         }
@@ -566,34 +670,40 @@ impl AppState {
         let mut entries = Vec::new();
 
         if !staged.is_empty() {
+            let count = staged.len();
             entries.push(GitEntry {
                 path: PathBuf::new(),
                 display_path: "Staged Changes".to_string(),
                 status: String::new(),
                 is_header: true,
                 category: GitCategory::Header,
+                count,
             });
             entries.extend(staged);
         }
 
         if !unstaged.is_empty() {
+            let count = unstaged.len();
             entries.push(GitEntry {
                 path: PathBuf::new(),
                 display_path: "Unstaged Changes".to_string(),
                 status: String::new(),
                 is_header: true,
                 category: GitCategory::Header,
+                count,
             });
             entries.extend(unstaged);
         }
 
         if !untracked.is_empty() {
+            let count = untracked.len();
             entries.push(GitEntry {
                 path: PathBuf::new(),
                 display_path: "Untracked Files".to_string(),
                 status: String::new(),
                 is_header: true,
                 category: GitCategory::Header,
+                count,
             });
             entries.extend(untracked);
         }

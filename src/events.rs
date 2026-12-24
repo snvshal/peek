@@ -1,4 +1,4 @@
-use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::time::Duration;
 
 use crate::state::{Mode, SearchMode};
@@ -6,9 +6,26 @@ use crate::state::{Mode, SearchMode};
 pub enum Action {
     Up,
     Down,
+    FastUp,
+    FastDown,
+    GoToLine,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    WordLeft,
+    WordRight,
     Open,
     ParentDir,
     Edit,
+    ExternalEdit,
+    Save,
+    Undo,
+    Redo,
+    Tab,
+    Delete,
     Quit,
     Back,
     Cancel,
@@ -17,6 +34,7 @@ pub enum Action {
     RepoSearch,
     ToggleCaseSensitive,
     ToggleWholeWord,
+    ToggleWrap,
     GitMode,
     ExitMode,
     None,
@@ -26,6 +44,7 @@ pub fn poll_action(
     timeout: Duration,
     mode: Mode,
     search_mode: SearchMode,
+    goto_line_active: bool,
 ) -> std::io::Result<Action> {
     if !event::poll(timeout)? {
         return Ok(Action::None);
@@ -33,6 +52,21 @@ pub fn poll_action(
 
     match event::read()? {
         Event::Key(key) => {
+            if key.kind == KeyEventKind::Release {
+                return Ok(Action::None);
+            }
+            if goto_line_active {
+                let allow_colon = mode == Mode::Edit;
+                return match key.code {
+                    KeyCode::Char(c) if c.is_ascii_digit() || (allow_colon && c == ':') => {
+                        Ok(Action::Char(c))
+                    }
+                    KeyCode::Backspace => Ok(Action::Back),
+                    KeyCode::Enter => Ok(Action::Open),
+                    KeyCode::Esc => Ok(Action::Cancel),
+                    _ => Ok(Action::None),
+                };
+            }
             if search_mode != SearchMode::Off {
                 return match key.code {
                     KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::ALT) => match c {
@@ -51,36 +85,93 @@ pub fn poll_action(
             }
 
             match mode {
-                Mode::View => match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => Ok(Action::Up),
-                    KeyCode::Down | KeyCode::Char('j') => Ok(Action::Down),
-                    KeyCode::Char('/') => Ok(Action::ActivateSearch),
-                    KeyCode::Char('e') => Ok(Action::Edit),
-                    KeyCode::Char('g') => Ok(Action::GitMode),
-                    KeyCode::Char('q') => Ok(Action::Quit),
-                    KeyCode::Esc => Ok(Action::ExitMode),
-                    _ => Ok(Action::None),
-                },
-                Mode::Browse => match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => Ok(Action::Up),
-                    KeyCode::Down | KeyCode::Char('j') => Ok(Action::Down),
-                    KeyCode::Enter | KeyCode::Char('l') => Ok(Action::Open),
-                    KeyCode::Char('e') => Ok(Action::Edit),
-                    KeyCode::Char('q') => Ok(Action::Quit),
-                    KeyCode::Esc => Ok(Action::ParentDir),
-                    KeyCode::Char('f') => Ok(Action::ActivateSearch),
-                    KeyCode::Char('/') => Ok(Action::RepoSearch),
-                    KeyCode::Char('g') => Ok(Action::GitMode),
-                    _ => Ok(Action::None),
-                },
-                Mode::GitStatus => match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => Ok(Action::Up),
-                    KeyCode::Down | KeyCode::Char('j') => Ok(Action::Down),
-                    KeyCode::Enter | KeyCode::Char('l') => Ok(Action::Open),
-                    KeyCode::Char('g') => Ok(Action::ExitMode),
-                    KeyCode::Char('q') => Ok(Action::Quit),
-                    _ => Ok(Action::None),
-                },
+                Mode::Edit => {
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    match key.code {
+                        KeyCode::Char('s') if ctrl => Ok(Action::Save),
+                        KeyCode::Char('q') if ctrl => Ok(Action::ExitMode),
+                        KeyCode::Char('z') if ctrl => Ok(Action::Undo),
+                        KeyCode::Char('y') if ctrl => Ok(Action::Redo),
+                        KeyCode::Char('g') if ctrl => Ok(Action::GoToLine),
+                        KeyCode::Left if ctrl => Ok(Action::WordLeft),
+                        KeyCode::Right if ctrl => Ok(Action::WordRight),
+                        KeyCode::Up if ctrl => Ok(Action::FastUp),
+                        KeyCode::Down if ctrl => Ok(Action::FastDown),
+                        KeyCode::Up => Ok(Action::Up),
+                        KeyCode::Down => Ok(Action::Down),
+                        KeyCode::Left => Ok(Action::Left),
+                        KeyCode::Right => Ok(Action::Right),
+                        KeyCode::Home => Ok(Action::Home),
+                        KeyCode::End => Ok(Action::End),
+                        KeyCode::PageUp => Ok(Action::PageUp),
+                        KeyCode::PageDown => Ok(Action::PageDown),
+                        KeyCode::Enter => Ok(Action::Open),
+                        KeyCode::Tab => Ok(Action::Tab),
+                        KeyCode::Backspace => Ok(Action::Back),
+                        KeyCode::Delete => Ok(Action::Delete),
+                        KeyCode::Esc => Ok(Action::ExitMode),
+                        KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                            Ok(Action::Char(c))
+                        }
+                        _ => Ok(Action::None),
+                    }
+                }
+                Mode::View => {
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    match key.code {
+                        KeyCode::Up if ctrl => Ok(Action::FastUp),
+                        KeyCode::Down if ctrl => Ok(Action::FastDown),
+                        KeyCode::PageUp => Ok(Action::FastUp),
+                        KeyCode::PageDown => Ok(Action::FastDown),
+                        KeyCode::Char('g') if ctrl => Ok(Action::GoToLine),
+                        KeyCode::Char(':') => Ok(Action::GoToLine),
+                        KeyCode::Up | KeyCode::Char('k') => Ok(Action::Up),
+                        KeyCode::Down | KeyCode::Char('j') => Ok(Action::Down),
+                        KeyCode::Left | KeyCode::Char('h') => Ok(Action::Left),
+                        KeyCode::Right | KeyCode::Char('l') => Ok(Action::Right),
+                        KeyCode::Char('w') => Ok(Action::ToggleWrap),
+                        KeyCode::Char('/') => Ok(Action::ActivateSearch),
+                        KeyCode::Char('e') => Ok(Action::Edit),
+                        KeyCode::Char('E') => Ok(Action::ExternalEdit),
+                        KeyCode::Char('g') => Ok(Action::GitMode),
+                        KeyCode::Esc => Ok(Action::ExitMode),
+                        _ => Ok(Action::None),
+                    }
+                }
+                Mode::Browse => {
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    match key.code {
+                        KeyCode::Up if ctrl => Ok(Action::FastUp),
+                        KeyCode::Down if ctrl => Ok(Action::FastDown),
+                        KeyCode::PageUp => Ok(Action::FastUp),
+                        KeyCode::PageDown => Ok(Action::FastDown),
+                        KeyCode::Up | KeyCode::Char('k') => Ok(Action::Up),
+                        KeyCode::Down | KeyCode::Char('j') => Ok(Action::Down),
+                        KeyCode::Enter | KeyCode::Char('l') => Ok(Action::Open),
+                        KeyCode::Char('e') => Ok(Action::Edit),
+                        KeyCode::Char('E') => Ok(Action::ExternalEdit),
+                        KeyCode::Char('q') => Ok(Action::Quit),
+                        KeyCode::Esc => Ok(Action::ParentDir),
+                        KeyCode::Char('f') => Ok(Action::ActivateSearch),
+                        KeyCode::Char('/') => Ok(Action::RepoSearch),
+                        KeyCode::Char('g') => Ok(Action::GitMode),
+                        _ => Ok(Action::None),
+                    }
+                }
+                Mode::GitStatus => {
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    match key.code {
+                        KeyCode::Up if ctrl => Ok(Action::FastUp),
+                        KeyCode::Down if ctrl => Ok(Action::FastDown),
+                        KeyCode::PageUp => Ok(Action::FastUp),
+                        KeyCode::PageDown => Ok(Action::FastDown),
+                        KeyCode::Up | KeyCode::Char('k') => Ok(Action::Up),
+                        KeyCode::Down | KeyCode::Char('j') => Ok(Action::Down),
+                        KeyCode::Enter | KeyCode::Char('l') => Ok(Action::Open),
+                        KeyCode::Char('g') | KeyCode::Esc => Ok(Action::ExitMode),
+                        _ => Ok(Action::None),
+                    }
+                }
             }
         }
         Event::Resize(_, _) => Ok(Action::None),

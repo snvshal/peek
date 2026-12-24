@@ -10,11 +10,15 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
+use crate::buffer::TextBuffer;
 use crate::editor;
 use crate::events::{self, Action};
 use crate::state::{AppState, Mode, SearchMode, SearchResult, ViewDiffState};
 use crate::ui;
 use crate::viewer;
+
+const FAST_SCROLL_STEP: usize = 10;
+const HORIZONTAL_PAN_STEP: usize = 4;
 
 pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) -> io::Result<()> {
     let current_dir = dir.to_path_buf();
@@ -24,13 +28,30 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
     loop {
         terminal.draw(|frame| ui::render(frame, &mut state))?;
 
-        let action = events::poll_action(Duration::from_millis(50), state.mode, state.search_mode)?;
+        let action = events::poll_action(
+            Duration::from_millis(50),
+            state.mode,
+            state.search_mode,
+            state.goto_line_active,
+        )?;
 
         match action {
             Action::Quit => {
                 break;
             }
             Action::Back => {
+                if state.goto_line_active {
+                    state.goto_line_query.pop();
+                    continue;
+                }
+                if state.mode == Mode::Edit {
+                    if let Some(buf) = state.edit_buffer.as_mut()
+                        && !buf.confirm_exit
+                    {
+                        buf.backspace();
+                    }
+                    continue;
+                }
                 if state.search_mode != SearchMode::Off {
                     if state.search_query.is_empty() {
                         state.cancel_search();
@@ -70,12 +91,31 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 }
             }
             Action::Cancel => {
-                if state.search_mode != SearchMode::Off {
+                if state.goto_line_active {
+                    state.goto_line_active = false;
+                    state.goto_line_query.clear();
+                } else if state.search_mode != SearchMode::Off {
                     state.cancel_search();
                 }
             }
             Action::ExitMode => {
-                if state.mode == Mode::View {
+                if state.mode == Mode::Edit {
+                    if let Some(buf) = state.edit_buffer.as_mut() {
+                        if buf.confirm_exit {
+                            buf.confirm_exit = false;
+                            buf.status_message = None;
+                        } else if buf.dirty {
+                            buf.confirm_exit = true;
+                        } else {
+                            exit_edit_mode(&mut state);
+                        }
+                    } else {
+                        exit_edit_mode(&mut state);
+                    }
+                } else if state.mode == Mode::View {
+                    state.goto_line_active = false;
+                    state.goto_line_query.clear();
+                    state.error_message = None;
                     if state.view_from_git {
                         state.mode = Mode::GitStatus;
                         state.view_diff_state = ViewDiffState::Normal;
@@ -87,68 +127,309 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     state.mode = Mode::Browse;
                 }
             }
+            Action::GoToLine => {
+                if state.mode == Mode::View && !state.view_is_binary {
+                    state.goto_line_active = true;
+                    state.goto_line_query.clear();
+                    state.error_message = None;
+                } else if state.mode == Mode::Edit
+                    && let Some(buf) = state.edit_buffer.as_ref()
+                    && !buf.confirm_exit
+                {
+                    state.goto_line_active = true;
+                    state.goto_line_query.clear();
+                }
+            }
+            Action::FastUp => {
+                state.error_message = None;
+                match state.mode {
+                    Mode::Browse => state.up_by(FAST_SCROLL_STEP),
+                    Mode::View => state.view_scroll_up_by(FAST_SCROLL_STEP),
+                    Mode::GitStatus => state.git_up_by(FAST_SCROLL_STEP),
+                    Mode::Edit => {
+                        if let Some(buf) = state.edit_buffer.as_mut()
+                            && !buf.confirm_exit
+                        {
+                            buf.move_page_up(FAST_SCROLL_STEP + 2);
+                        }
+                    }
+                }
+            }
+            Action::FastDown => {
+                state.error_message = None;
+                match state.mode {
+                    Mode::Browse => state.down_by(FAST_SCROLL_STEP),
+                    Mode::View => state.view_scroll_down_by(FAST_SCROLL_STEP),
+                    Mode::GitStatus => state.git_down_by(FAST_SCROLL_STEP),
+                    Mode::Edit => {
+                        if let Some(buf) = state.edit_buffer.as_mut()
+                            && !buf.confirm_exit
+                        {
+                            buf.move_page_down(FAST_SCROLL_STEP + 2);
+                        }
+                    }
+                }
+            }
             Action::Up => {
-                if state.search_mode == SearchMode::FileName
+                if state.mode == Mode::Edit {
+                    if let Some(buf) = state.edit_buffer.as_mut()
+                        && !buf.confirm_exit
+                    {
+                        buf.move_up();
+                    }
+                } else if state.search_mode == SearchMode::FileName
                     || state.search_mode == SearchMode::RepoContent
                 {
                     state.search_up();
                 } else if state.search_mode == SearchMode::InFile {
                     state.prev_infile_match();
                 } else {
+                    state.error_message = None;
                     match state.mode {
                         Mode::Browse => state.up(),
                         Mode::View => state.view_scroll_up(),
                         Mode::GitStatus => state.git_up(),
+                        Mode::Edit => {}
                     }
                 }
             }
             Action::Down => {
-                if state.search_mode == SearchMode::FileName
+                if state.mode == Mode::Edit {
+                    if let Some(buf) = state.edit_buffer.as_mut()
+                        && !buf.confirm_exit
+                    {
+                        buf.move_down();
+                    }
+                } else if state.search_mode == SearchMode::FileName
                     || state.search_mode == SearchMode::RepoContent
                 {
                     state.search_down();
                 } else if state.search_mode == SearchMode::InFile {
                     state.next_infile_match();
                 } else {
+                    state.error_message = None;
                     match state.mode {
                         Mode::Browse => state.down(),
                         Mode::View => state.view_scroll_down(),
                         Mode::GitStatus => state.git_down(),
+                        Mode::Edit => {}
                     }
                 }
             }
-            Action::Open => match state.search_mode {
-                SearchMode::FileName => {
-                    if let Some(result) = state.search_result_entry().cloned() {
-                        state.cancel_search();
-                        open_entry(&mut state, result.path)?;
+            Action::Left => {
+                if state.mode == Mode::Edit {
+                    if let Some(buf) = state.edit_buffer.as_mut()
+                        && !buf.confirm_exit
+                    {
+                        buf.move_left();
                     }
+                } else if state.mode == Mode::View {
+                    state.view_pan_left(HORIZONTAL_PAN_STEP);
                 }
-                SearchMode::RepoContent => {
-                    if let Some(result) = state.search_result_entry().cloned() {
-                        let query = state.search_query.clone();
-                        let cs = state.case_sensitive;
-                        let ww = state.whole_word;
-                        let target_line = result.line;
-                        state.cancel_search();
-                        open_entry(&mut state, result.path)?;
-                        state.search_mode = SearchMode::InFile;
-                        state.search_query = query;
-                        state.case_sensitive = cs;
-                        state.whole_word = ww;
-                        state.update_infile_search();
-                        state.view_scroll = target_line.saturating_sub(5);
+            }
+            Action::Right => {
+                if state.mode == Mode::Edit {
+                    if let Some(buf) = state.edit_buffer.as_mut()
+                        && !buf.confirm_exit
+                    {
+                        buf.move_right();
                     }
+                } else if state.mode == Mode::View {
+                    state.view_pan_right(HORIZONTAL_PAN_STEP);
                 }
-                SearchMode::InFile => {}
-                SearchMode::Off => match state.mode {
-                    Mode::Browse => handle_open(&mut state)?,
-                    Mode::GitStatus => handle_git_open(&mut state)?,
-                    _ => {}
-                },
-            },
+            }
+            Action::ToggleWrap => {
+                if state.mode == Mode::View {
+                    state.view_toggle_wrap();
+                }
+            }
+            Action::Home => {
+                if let Some(buf) = state.edit_buffer.as_mut()
+                    && state.mode == Mode::Edit
+                    && !buf.confirm_exit
+                {
+                    buf.move_home();
+                }
+            }
+            Action::End => {
+                if let Some(buf) = state.edit_buffer.as_mut()
+                    && state.mode == Mode::Edit
+                    && !buf.confirm_exit
+                {
+                    buf.move_end();
+                }
+            }
+            Action::PageUp => {
+                if let Some(buf) = state.edit_buffer.as_mut()
+                    && state.mode == Mode::Edit
+                    && !buf.confirm_exit
+                {
+                    buf.move_page_up(state.edit_viewport_height);
+                }
+            }
+            Action::PageDown => {
+                if let Some(buf) = state.edit_buffer.as_mut()
+                    && state.mode == Mode::Edit
+                    && !buf.confirm_exit
+                {
+                    buf.move_page_down(state.edit_viewport_height);
+                }
+            }
+            Action::WordLeft => {
+                if let Some(buf) = state.edit_buffer.as_mut()
+                    && state.mode == Mode::Edit
+                    && !buf.confirm_exit
+                {
+                    buf.move_word_left();
+                }
+            }
+            Action::WordRight => {
+                if let Some(buf) = state.edit_buffer.as_mut()
+                    && state.mode == Mode::Edit
+                    && !buf.confirm_exit
+                {
+                    buf.move_word_right();
+                }
+            }
+            Action::Tab => {
+                if let Some(buf) = state.edit_buffer.as_mut()
+                    && state.mode == Mode::Edit
+                    && !buf.confirm_exit
+                {
+                    buf.insert_tab();
+                }
+            }
+            Action::Delete => {
+                if let Some(buf) = state.edit_buffer.as_mut()
+                    && state.mode == Mode::Edit
+                    && !buf.confirm_exit
+                {
+                    buf.delete();
+                }
+            }
+            Action::Save => {
+                if let Some(buf) = state.edit_buffer.as_mut()
+                    && state.mode == Mode::Edit
+                    && !buf.confirm_exit
+                    && let Err(e) = buf.save()
+                {
+                    buf.status_message = Some(format!("Save failed: {}", e));
+                }
+            }
+            Action::Undo => {
+                if let Some(buf) = state.edit_buffer.as_mut()
+                    && state.mode == Mode::Edit
+                    && !buf.confirm_exit
+                {
+                    buf.undo();
+                }
+            }
+            Action::Redo => {
+                if let Some(buf) = state.edit_buffer.as_mut()
+                    && state.mode == Mode::Edit
+                    && !buf.confirm_exit
+                {
+                    buf.redo();
+                }
+            }
+            Action::Open => {
+                if state.goto_line_active {
+                    if let Some((line_opt, col_opt)) = parse_goto_target(&state.goto_line_query) {
+                        if state.mode == Mode::Edit {
+                            if let Some(buf) = state.edit_buffer.as_mut() {
+                                let target_line = line_opt.unwrap_or(buf.cursor_line);
+                                buf.jump_to_line_col(target_line, col_opt.unwrap_or(0));
+                            }
+                        } else if state.mode == Mode::View
+                            && let Some(line_idx) = line_opt
+                        {
+                            state.view_pending_line = Some(line_idx);
+                        }
+                    }
+                    state.goto_line_active = false;
+                    state.goto_line_query.clear();
+                    continue;
+                }
+                if state.mode == Mode::Edit {
+                    if let Some(buf) = state.edit_buffer.as_mut()
+                        && !buf.confirm_exit
+                    {
+                        buf.insert_newline();
+                    }
+                    continue;
+                }
+                match state.search_mode {
+                    SearchMode::FileName => {
+                        if let Some(result) = state.search_result_entry().cloned() {
+                            state.cancel_search();
+                            open_entry(&mut state, result.path)?;
+                        }
+                    }
+                    SearchMode::RepoContent => {
+                        if let Some(result) = state.search_result_entry().cloned() {
+                            let query = state.search_query.clone();
+                            let cs = state.case_sensitive;
+                            let ww = state.whole_word;
+                            let target_line = result.line;
+                            state.cancel_search();
+                            open_entry(&mut state, result.path)?;
+                            state.search_mode = SearchMode::InFile;
+                            state.search_query = query;
+                            state.case_sensitive = cs;
+                            state.whole_word = ww;
+                            state.update_infile_search();
+                            state.view_pending_line = Some(target_line.saturating_sub(5));
+                        }
+                    }
+                    SearchMode::InFile => {}
+                    SearchMode::Off => match state.mode {
+                        Mode::Browse => handle_open(&mut state)?,
+                        Mode::GitStatus => handle_git_open(&mut state)?,
+                        _ => {}
+                    },
+                }
+            }
             Action::Char(c) => {
-                if state.search_mode != SearchMode::Off {
+                if state.goto_line_active {
+                    let allow = if c == ':' {
+                        state.mode == Mode::Edit && !state.goto_line_query.contains(':')
+                    } else {
+                        c.is_ascii_digit()
+                    };
+                    if allow && state.goto_line_query.len() < 16 {
+                        state.goto_line_query.push(c);
+                    }
+                    continue;
+                }
+                if state.mode == Mode::Edit {
+                    let mut should_exit = false;
+                    if let Some(buf) = state.edit_buffer.as_mut() {
+                        if buf.confirm_exit {
+                            match c {
+                                'y' | 'Y' => match buf.save() {
+                                    Ok(()) => should_exit = true,
+                                    Err(e) => {
+                                        buf.confirm_exit = false;
+                                        buf.status_message = Some(format!("Save failed: {}", e));
+                                    }
+                                },
+                                'n' | 'N' => {
+                                    should_exit = true;
+                                }
+                                'c' | 'C' => {
+                                    buf.confirm_exit = false;
+                                    buf.status_message = None;
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            buf.insert_char(c);
+                        }
+                    }
+                    if should_exit {
+                        exit_edit_mode(&mut state);
+                    }
+                } else if state.search_mode != SearchMode::Off {
                     state.search_query.push(c);
                     match state.search_mode {
                         SearchMode::FileName => {
@@ -197,7 +478,26 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         .view_file_status
                         .as_ref()
                         .is_some_and(|s| s.ends_with("(All)"));
-                    if state.mode == Mode::GitStatus || (state.mode == Mode::View && is_all_diff) {
+                    if state.mode == Mode::GitStatus
+                        || state.mode == Mode::Edit
+                        || (state.mode == Mode::View && is_all_diff)
+                    {
+                        // Disabled here
+                    } else {
+                        handle_builtin_edit(&mut state);
+                    }
+                }
+            }
+            Action::ExternalEdit => {
+                if state.search_mode == SearchMode::Off {
+                    let is_all_diff = state
+                        .view_file_status
+                        .as_ref()
+                        .is_some_and(|s| s.ends_with("(All)"));
+                    if state.mode == Mode::GitStatus
+                        || state.mode == Mode::Edit
+                        || (state.mode == Mode::View && is_all_diff)
+                    {
                         // Disable editing in Git Mode list or combined diff views
                     } else {
                         handle_edit(&mut state, terminal)?;
@@ -295,6 +595,9 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                                     Ok(content) => {
                                         state.view_content = content.content;
                                         state.view_scroll = 0;
+                                        state.view_hscroll = 0;
+                                        state.view_max_hscroll = 0;
+                                        state.view_top_logical_line = 0;
                                         state.view_is_binary = content.is_binary;
                                         state.view_truncated = content.truncated;
                                         state.view_line_count = content.line_count;
@@ -327,6 +630,9 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                                 };
                                 state.view_content = diff_content;
                                 state.view_scroll = 0;
+                                state.view_hscroll = 0;
+                                state.view_max_hscroll = 0;
+                                state.view_top_logical_line = 0;
                                 state.view_diff_state = target_state;
                                 state.view_line_count = state.view_content.lines().count();
                                 state.view_is_binary = false;
@@ -869,16 +1175,115 @@ fn handle_edit(
     edit_file(&filepath, state, terminal)
 }
 
+fn handle_builtin_edit(state: &mut AppState) {
+    let (filepath, start_line) = match state.mode {
+        Mode::View => {
+            let line = if state.view_diff_state == ViewDiffState::Normal {
+                state.view_top_logical_line
+            } else {
+                0
+            };
+            (state.view_path.clone(), line)
+        }
+        Mode::Browse => {
+            let Some(entry) = state.selected_entry().cloned() else {
+                return;
+            };
+            if entry.is_dir {
+                return;
+            }
+            (state.current_path.join(&entry.name), 0)
+        }
+        _ => return,
+    };
+
+    match TextBuffer::from_file(&filepath) {
+        Ok(mut buf) => {
+            buf.jump_to_line(start_line);
+            state.edit_return_mode = state.mode;
+            state.edit_buffer = Some(buf);
+            state.error_message = None;
+            state.mode = Mode::Edit;
+        }
+        Err(e) => {
+            state.error_message = Some(e.to_string());
+        }
+    }
+}
+
+fn exit_edit_mode(state: &mut AppState) {
+    state.goto_line_active = false;
+    state.goto_line_query.clear();
+    let return_mode = state.edit_return_mode;
+    let edited_path = state.edit_buffer.take().map(|b| b.path);
+    state.mode = return_mode;
+    let refresh_err = state.refresh().err();
+
+    if return_mode == Mode::View
+        && let Some(path) = edited_path
+    {
+        match state.view_diff_state {
+            ViewDiffState::Normal => match viewer::load_file(&path) {
+                Ok(content) => {
+                    state.view_content = content.content;
+                    state.view_is_binary = content.is_binary;
+                    state.view_truncated = content.truncated;
+                    state.view_line_count = content.line_count;
+                    state.view_max_scroll = 0;
+                }
+                Err(e) => {
+                    state.error_message = Some(format!("Cannot reload file: {}", e));
+                }
+            },
+            ViewDiffState::Staged => {
+                state.view_content = get_staged_diff(&state.current_path, &path);
+                state.view_line_count = state.view_content.lines().count();
+                state.view_max_scroll = 0;
+                state.view_hscroll = 0;
+                state.view_max_hscroll = 0;
+            }
+            ViewDiffState::Unstaged => {
+                state.view_content = get_unstaged_diff(&state.current_path, &path);
+                state.view_line_count = state.view_content.lines().count();
+                state.view_max_scroll = 0;
+                state.view_hscroll = 0;
+                state.view_max_hscroll = 0;
+            }
+            ViewDiffState::Untracked => {
+                state.view_content = get_untracked_diff(&state.current_path, &path);
+                state.view_line_count = state.view_content.lines().count();
+                state.view_max_scroll = 0;
+                state.view_hscroll = 0;
+                state.view_max_hscroll = 0;
+            }
+        }
+        let (has_staged, has_unstaged, is_untracked) =
+            get_file_git_status(&state.current_path, &path);
+        state.view_has_staged = has_staged;
+        state.view_has_unstaged = has_unstaged;
+        state.view_is_untracked = is_untracked;
+    }
+
+    if let Some(e) = refresh_err {
+        state.error_message = Some(format!("Refresh failed: {}", e));
+    }
+}
+
 fn edit_file(
     filepath: &Path,
     state: &mut AppState,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 ) -> io::Result<()> {
+    let Some(editor) = editor::get_editor() else {
+        state.error_message =
+            Some("No external editor found — set $EDITOR or install edit/nano".to_string());
+        return Ok(());
+    };
+
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
 
-    let editor = editor::get_editor();
     let result = editor::open_file(&editor, filepath);
 
     enable_raw_mode()?;
@@ -887,12 +1292,50 @@ fn edit_file(
     let backend = CrosstermBackend::new(stdout);
     *terminal = Terminal::new(backend)?;
 
+    let refresh_err = state.refresh().err();
+
     if let Err(e) = result {
         state.error_message = Some(format!("Editor error: {}", e));
+    } else if let Some(e) = refresh_err {
+        state.error_message = Some(format!("Refresh failed: {}", e));
     }
 
-    let _ = state.refresh();
     Ok(())
+}
+
+/// Parse `line`, `line:col`, or `:col` into 0-based indices, clamping `0` to `1` (index `0`).
+/// A `None` line means keep the current line (for `:col`).
+fn parse_goto_target(input: &str) -> Option<(Option<usize>, Option<usize>)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed == ":" {
+        return None;
+    }
+    let mut parts = trimmed.split(':');
+    let line_str = parts.next()?;
+    let line_idx = if line_str.is_empty() {
+        None
+    } else {
+        let line_num = line_str.parse::<usize>().ok()?;
+        Some(line_num.max(1) - 1)
+    };
+
+    let col_idx = match parts.next() {
+        None | Some("") => None,
+        Some(col_str) => {
+            let col_num = col_str.parse::<usize>().ok()?;
+            Some(col_num.max(1) - 1)
+        }
+    };
+
+    if parts.next().is_some() {
+        return None;
+    }
+
+    if line_idx.is_none() && col_idx.is_none() {
+        return None;
+    }
+
+    Some((line_idx, col_idx))
 }
 
 fn is_whole_word(text: &str, query: &str) -> bool {
@@ -906,4 +1349,25 @@ fn is_whole_word(text: &str, query: &str) -> bool {
             || !is_word(chars[char_pos + query_chars.len()]);
         before_ok && after_ok
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_goto_target;
+
+    #[test]
+    fn parse_goto_line_and_col() {
+        assert_eq!(parse_goto_target("42"), Some((Some(41), None)));
+        assert_eq!(parse_goto_target("100:35"), Some((Some(99), Some(34))));
+        assert_eq!(parse_goto_target("0"), Some((Some(0), None)));
+        assert_eq!(parse_goto_target("10:0"), Some((Some(9), Some(0))));
+        assert_eq!(parse_goto_target("0:0"), Some((Some(0), Some(0))));
+        assert_eq!(parse_goto_target("12:"), Some((Some(11), None)));
+        assert_eq!(parse_goto_target(":5"), Some((None, Some(4))));
+        assert_eq!(parse_goto_target(":0"), Some((None, Some(0))));
+        assert_eq!(parse_goto_target(":"), None);
+        assert_eq!(parse_goto_target(""), None);
+        assert_eq!(parse_goto_target("1:2:3"), None);
+        assert_eq!(parse_goto_target("abc"), None);
+    }
 }

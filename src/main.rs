@@ -1,8 +1,10 @@
 mod app;
+mod buffer;
 mod editor;
 mod events;
 mod filesystem;
 mod state;
+mod theme;
 mod ui;
 mod viewer;
 
@@ -30,15 +32,20 @@ fn main() -> io::Result<()> {
             println!("Usage: peek [directory]");
             println!();
             println!("Options:");
-            println!("  -h, --help     Show this help");
+            println!("  -h, --help         Show this help");
             println!("  -v, -V, --version  Show version");
             println!();
             println!("Keys:");
-            println!("  \u{2191}\u{2192}/j/k  Move / scroll");
+            println!("  \u{2191}\u{2193}/j/k       Move / scroll");
+            println!("  Ctrl+\u{2191}\u{2193}/PgUp/Dn  Fast scroll (10 lines)");
             println!("  Enter/l      Open directory or file");
-            println!("  Esc          Parent directory");
-            println!("  e            Edit file in $EDITOR");
-            println!("  q            Quit / exit viewer");
+            println!("  Esc          Parent directory / exit mode");
+            println!("  e            Quick edit file (built-in)");
+            println!("  E            Edit file in $EDITOR / edit");
+            println!("  g            Git status / cycle diffs");
+            println!("  Ctrl+G / :   Go to line (line[:col] in Edit)");
+            println!("  w            Toggle wrap / unwrap in Viewer");
+            println!("  q            Quit (Browse mode)");
             println!("  f            File name search");
             println!("  /            Text content search");
             println!("  Alt+c        Toggle case sensitivity");
@@ -68,6 +75,13 @@ fn main() -> io::Result<()> {
 }
 
 fn run_app(dir: &Path) -> io::Result<()> {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        default_hook(info);
+    }));
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
