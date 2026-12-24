@@ -264,7 +264,6 @@ fn render_browse_list_screen(frame: &mut Frame, area: Rect, state: &mut AppState
             s.push(("Esc", "Parent"));
         }
         s.push(("a", "Actions"));
-        s.push((".", if state.show_hidden { "Hide" } else { "Hidden" }));
         if state.is_git_repo {
             s.push(("g", "Git"));
         }
