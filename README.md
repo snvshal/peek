@@ -74,6 +74,7 @@ peek --version          # show version
 | `a` (`Ctrl+Enter`)    | Action menu (bottom strip) | —                            | —                         | —                     |
 | `n` / `N`             | New file / new folder      | —                            | —                         | —                     |
 | `r` / `d`             | Rename / delete (confirm)  | —                            | —                         | —                     |
+| `.`                   | Toggle hidden files/dirs   | —                            | —                         | —                     |
 | `g`                   | Enter git status           | Cycle diffs / show file      | —                         | Exit to browse        |
 | `Ctrl+G` (`:` in View) | —                         | Go to line number            | Go to `[line][:col]`      | —                     |
 | `w` (`←`/`→` `h`/`l`) | —                         | Toggle wrap / pan horizontally | —                       | —                     |

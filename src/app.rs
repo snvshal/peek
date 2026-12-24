@@ -354,6 +354,11 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     state.view_toggle_wrap();
                 }
             }
+            Action::ToggleHidden => {
+                if state.mode == Mode::Browse && state.search_mode == SearchMode::Off {
+                    state.toggle_hidden();
+                }
+            }
             Action::Home => {
                 if !matches!(state.file_prompt, FilePrompt::None) {
                     match &mut state.file_prompt {
@@ -1416,10 +1421,22 @@ fn apply_file_prompt(state: &mut AppState) {
                 state.error_message = Some(format!("Refresh failed: {}", e));
                 return;
             }
-            if let Some(name) = select_name
-                && let Some(pos) = state.entries.iter().position(|e| e.name == name)
-            {
-                state.selected_index = pos;
+            if let Some(name) = select_name {
+                if let Some(pos) = state.entries.iter().position(|e| e.name == name) {
+                    state.selected_index = pos;
+                } else if !state.show_hidden
+                    && state.current_path.join(&name).symlink_metadata().is_ok()
+                {
+                    // Reveal hidden entries so a newly created/renamed dotfile or hidden entry is visible and selected.
+                    state.show_hidden = true;
+                    if let Err(e) = state.refresh() {
+                        state.error_message = Some(format!("Refresh failed: {}", e));
+                        return;
+                    }
+                    if let Some(pos) = state.entries.iter().position(|e| e.name == name) {
+                        state.selected_index = pos;
+                    }
+                }
             }
         }
         Err(e) => {

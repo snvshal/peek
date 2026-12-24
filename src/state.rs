@@ -63,6 +63,7 @@ pub struct FileEntry {
     pub is_dir: bool,
     pub is_symlink: bool,
     pub is_executable: bool,
+    pub is_hidden: bool,
     pub size: u64,
 }
 
@@ -140,6 +141,7 @@ pub struct AppState {
     pub goto_line_query: String,
     pub goto_line_cursor: usize,
     pub file_prompt: FilePrompt,
+    pub show_hidden: bool,
 }
 
 impl AppState {
@@ -195,6 +197,7 @@ impl AppState {
             goto_line_query: String::new(),
             goto_line_cursor: 0,
             file_prompt: FilePrompt::None,
+            show_hidden: false,
         }
     }
 
@@ -304,7 +307,7 @@ impl AppState {
     }
 
     pub fn refresh(&mut self) -> Result<(), std::io::Error> {
-        self.entries = crate::filesystem::read_directory(&self.current_path)?;
+        self.entries = crate::filesystem::read_directory(&self.current_path, self.show_hidden)?;
         if self.selected_index >= self.entries.len() {
             self.selected_index = self.entries.len().saturating_sub(1);
         }
@@ -316,6 +319,22 @@ impl AppState {
             None
         };
         Ok(())
+    }
+
+    pub fn toggle_hidden(&mut self) {
+        let prev_name = self.selected_entry().map(|e| e.name.clone());
+        self.show_hidden = !self.show_hidden;
+        if let Err(e) = self.refresh() {
+            self.error_message = Some(format!("Cannot read directory: {}", e));
+            return;
+        }
+        if let Some(name) = prev_name
+            && let Some(pos) = self.entries.iter().position(|e| e.name == name)
+        {
+            self.selected_index = pos;
+        } else if self.selected_index >= self.entries.len() {
+            self.selected_index = self.entries.len().saturating_sub(1);
+        }
     }
 
     pub fn enter_view(

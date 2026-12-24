@@ -45,6 +45,7 @@ fn main() -> io::Result<()> {
             println!("  a / Ctrl+Enter    Action menu for selected entry");
             println!("  n / N             New file (trailing / for dir) / new folder");
             println!("  r / d             Rename / delete (with confirm)");
+            println!("  .                 Toggle OS-hidden files/folders");
             println!("  g                 Git status / cycle diffs");
             println!("  Ctrl+G / :        Go to line ([line][:col] in Edit)");
             println!("  w                 Toggle wrap / unwrap in Viewer");

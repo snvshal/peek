@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::state::FileEntry;
 
-pub fn read_directory(path: &Path) -> std::io::Result<Vec<FileEntry>> {
+pub fn read_directory(path: &Path, show_hidden: bool) -> std::io::Result<Vec<FileEntry>> {
     let mut entries = Vec::new();
 
     for entry in fs::read_dir(path)? {
@@ -12,6 +12,10 @@ pub fn read_directory(path: &Path) -> std::io::Result<Vec<FileEntry>> {
         let name = entry.file_name().to_string_lossy().to_string();
 
         let sym_meta = fs::symlink_metadata(entry.path())?;
+        let is_hidden = is_hidden_entry(&name, &sym_meta);
+        if !show_hidden && is_hidden {
+            continue;
+        }
         let is_symlink = sym_meta.file_type().is_symlink();
 
         let is_dir = if is_symlink {
@@ -33,6 +37,7 @@ pub fn read_directory(path: &Path) -> std::io::Result<Vec<FileEntry>> {
             is_dir,
             is_symlink,
             is_executable,
+            is_hidden,
             size,
         });
     }
@@ -59,6 +64,18 @@ fn is_executable_impl(metadata: &fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn is_executable_impl(_metadata: &fs::Metadata) -> bool {
     false
+}
+
+#[cfg(windows)]
+pub fn is_hidden_entry(_name: &str, metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+}
+
+#[cfg(not(windows))]
+pub fn is_hidden_entry(name: &str, _metadata: &fs::Metadata) -> bool {
+    name.starts_with('.')
 }
 
 fn has_invalid_segment_chars(seg: &str) -> bool {
@@ -300,6 +317,58 @@ mod tests {
         assert!(dir.join("clean.txt").is_file());
         delete_entry(&dir, "clean.txt").unwrap();
         assert!(!dir.join("clean.txt").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hides_os_hidden_entries_by_default() {
+        let dir = make_temp_dir("hidden");
+        fs::write(dir.join("visible.txt"), "ok").unwrap();
+        let dotfile = dir.join(".github_test");
+        fs::write(&dotfile, "ci").unwrap();
+
+        #[cfg(windows)]
+        {
+            // On Windows, dotfiles without FILE_ATTRIBUTE_HIDDEN stay visible.
+            let entries = read_directory(&dir, false).unwrap();
+            assert_eq!(entries.len(), 2);
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.name == ".github_test" && !e.is_hidden)
+            );
+
+            // Mark a file with the Windows Hidden attribute and verify it's filtered out.
+            let hidden_file = dir.join("win_hidden.txt");
+            fs::write(&hidden_file, "shh").unwrap();
+            let status = std::process::Command::new("attrib")
+                .args(["+h", hidden_file.to_str().unwrap()])
+                .status()
+                .expect("failed to run attrib");
+            assert!(status.success(), "attrib +h failed");
+
+            let hidden_off = read_directory(&dir, false).unwrap();
+            assert!(!hidden_off.iter().any(|e| e.name == "win_hidden.txt"));
+
+            let hidden_on = read_directory(&dir, true).unwrap();
+            let found = hidden_on
+                .iter()
+                .find(|e| e.name == "win_hidden.txt")
+                .unwrap();
+            assert!(found.is_hidden);
+        }
+
+        #[cfg(not(windows))]
+        {
+            let hidden_off = read_directory(&dir, false).unwrap();
+            assert_eq!(hidden_off.len(), 1);
+            assert_eq!(hidden_off[0].name, "visible.txt");
+
+            let hidden_on = read_directory(&dir, true).unwrap();
+            let found = hidden_on.iter().find(|e| e.name == ".github_test").unwrap();
+            assert!(found.is_hidden);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

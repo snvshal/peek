@@ -40,6 +40,7 @@ pub enum Action {
     ToggleCaseSensitive,
     ToggleWholeWord,
     ToggleWrap,
+    ToggleHidden,
     GitMode,
     ExitMode,
     None,
@@ -221,6 +222,11 @@ pub fn poll_action(
                         KeyCode::Esc => Ok(Action::ParentDir),
                         KeyCode::Char('f') => Ok(Action::ActivateSearch),
                         KeyCode::Char('/') => Ok(Action::RepoSearch),
+                        KeyCode::Char('.')
+                            if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) =>
+                        {
+                            Ok(Action::ToggleHidden)
+                        }
                         KeyCode::Char('g') => Ok(Action::GitMode),
                         _ => Ok(Action::None),
                     }

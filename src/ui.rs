@@ -264,6 +264,7 @@ fn render_browse_list_screen(frame: &mut Frame, area: Rect, state: &mut AppState
             s.push(("Esc", "Parent"));
         }
         s.push(("a", "Actions"));
+        s.push((".", if state.show_hidden { "Hide" } else { "Hidden" }));
         if state.is_git_repo {
             s.push(("g", "Git"));
         }
@@ -292,6 +293,17 @@ fn render_browse_list_screen(frame: &mut Frame, area: Rect, state: &mut AppState
     };
     right_width += " BROWSE ".width() + 1 + pos_text.width() + 1;
     right_spans.push(badge_span("BROWSE", theme::mode_badge_style(theme::ACCENT)));
+    if state.show_hidden {
+        right_width += " ALL ".width() + 1;
+        right_spans.push(Span::raw(" "));
+        right_spans.push(Span::styled(
+            " ALL ",
+            Style::new()
+                .fg(theme::MUTED)
+                .bg(theme::HEADER_BADGE_BG)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     right_spans.push(Span::raw(" "));
     right_spans.push(Span::styled(pos_text, theme::subtle_style()));
     right_spans.push(Span::raw(" "));
@@ -620,16 +632,21 @@ fn render_browse_entries(frame: &mut Frame, area: Rect, state: &AppState) {
                         theme::select_muted_style(),
                     )
                 } else {
-                    let ns = if entry.is_dir {
-                        Style::new().fg(base_fg).add_modifier(Modifier::BOLD)
+                    let fg = if entry.is_hidden {
+                        theme::MUTED
                     } else {
-                        Style::new().fg(base_fg)
+                        base_fg
+                    };
+                    let ns = if entry.is_dir {
+                        Style::new().fg(fg).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(fg)
                     };
                     (
                         " ",
                         Style::new(),
                         ns,
-                        Style::new().fg(base_fg),
+                        Style::new().fg(fg),
                         Style::new(),
                         theme::muted_style(),
                     )
