@@ -26,6 +26,37 @@ pub enum SearchMode {
     InFile,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptMode {
+    None,
+    Text,
+    Confirm,
+    Actions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilePrompt {
+    None,
+    ActionMenu,
+    NewFile {
+        input: String,
+        cursor: usize,
+    },
+    NewDir {
+        input: String,
+        cursor: usize,
+    },
+    Rename {
+        original: String,
+        input: String,
+        cursor: usize,
+    },
+    ConfirmDelete {
+        name: String,
+        is_dir: bool,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct FileEntry {
     pub name: String,
@@ -82,6 +113,7 @@ pub struct AppState {
     pub view_line_count: usize,
     pub search_mode: SearchMode,
     pub search_query: String,
+    pub search_cursor: usize,
     pub search_results: Vec<SearchResult>,
     pub search_selected: usize,
     pub search_scroll: usize,
@@ -106,6 +138,8 @@ pub struct AppState {
     pub edit_viewport_height: usize,
     pub goto_line_active: bool,
     pub goto_line_query: String,
+    pub goto_line_cursor: usize,
+    pub file_prompt: FilePrompt,
 }
 
 impl AppState {
@@ -134,6 +168,7 @@ impl AppState {
             view_line_count: 0,
             search_mode: SearchMode::Off,
             search_query: String::new(),
+            search_cursor: 0,
             search_results: Vec::new(),
             search_selected: 0,
             search_scroll: 0,
@@ -158,6 +193,8 @@ impl AppState {
             edit_viewport_height: 20,
             goto_line_active: false,
             goto_line_query: String::new(),
+            goto_line_cursor: 0,
+            file_prompt: FilePrompt::None,
         }
     }
 
@@ -170,6 +207,17 @@ impl AppState {
             out.status.success()
         } else {
             false
+        }
+    }
+
+    pub fn prompt_mode(&self) -> PromptMode {
+        match &self.file_prompt {
+            FilePrompt::None => PromptMode::None,
+            FilePrompt::ActionMenu => PromptMode::Actions,
+            FilePrompt::ConfirmDelete { .. } => PromptMode::Confirm,
+            FilePrompt::NewFile { .. } | FilePrompt::NewDir { .. } | FilePrompt::Rename { .. } => {
+                PromptMode::Text
+            }
         }
     }
 
@@ -381,6 +429,7 @@ impl AppState {
     pub fn enter_file_search(&mut self) {
         self.search_mode = SearchMode::FileName;
         self.search_query = String::new();
+        self.search_cursor = 0;
         self.search_results = Vec::new();
         self.search_selected = 0;
         self.search_scroll = 0;
@@ -392,6 +441,7 @@ impl AppState {
     pub fn enter_content_search(&mut self) {
         self.search_mode = SearchMode::RepoContent;
         self.search_query = String::new();
+        self.search_cursor = 0;
         self.search_results = Vec::new();
         self.search_selected = 0;
         self.search_scroll = 0;
@@ -403,6 +453,7 @@ impl AppState {
     pub fn enter_infile_search(&mut self) {
         self.search_mode = SearchMode::InFile;
         self.search_query = String::new();
+        self.search_cursor = 0;
         self.search_matches = Vec::new();
         self.search_current_match = 0;
         self.case_sensitive = false;
@@ -412,6 +463,7 @@ impl AppState {
     pub fn cancel_search(&mut self) {
         self.search_mode = SearchMode::Off;
         self.search_query = String::new();
+        self.search_cursor = 0;
         self.search_results = Vec::new();
         self.search_selected = 0;
         self.search_scroll = 0;
@@ -758,6 +810,46 @@ impl AppState {
     }
 }
 
+fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(idx, _)| idx)
+        .unwrap_or(s.len())
+}
+
+pub fn insert_char_at(s: &mut String, cursor: &mut usize, c: char) {
+    let clamped = (*cursor).min(s.chars().count());
+    let byte_idx = char_to_byte(s, clamped);
+    s.insert(byte_idx, c);
+    *cursor = clamped + 1;
+}
+
+pub fn backspace_at(s: &mut String, cursor: &mut usize) -> bool {
+    let clamped = (*cursor).min(s.chars().count());
+    if clamped == 0 {
+        *cursor = 0;
+        return false;
+    }
+    let start = char_to_byte(s, clamped - 1);
+    let end = char_to_byte(s, clamped);
+    s.replace_range(start..end, "");
+    *cursor = clamped - 1;
+    true
+}
+
+pub fn delete_at(s: &mut String, cursor: &mut usize) -> bool {
+    let len = s.chars().count();
+    let clamped = (*cursor).min(len);
+    *cursor = clamped;
+    if clamped >= len {
+        return false;
+    }
+    let start = char_to_byte(s, clamped);
+    let end = char_to_byte(s, clamped + 1);
+    s.replace_range(start..end, "");
+    true
+}
+
 fn is_word_boundary(chars: &[char], pos: usize, len: usize) -> bool {
     let is_word = |&c: &char| c.is_alphanumeric() || c == '_';
     let before_ok = pos == 0 || !is_word(&chars[pos - 1]);
@@ -814,4 +906,31 @@ fn unescape_git_path(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&result).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{backspace_at, delete_at, insert_char_at};
+
+    #[test]
+    fn line_input_cursor_editing_utf8() {
+        let mut s = String::from("hélo");
+        let mut cur = 2; // between 'é' and 'l'
+        insert_char_at(&mut s, &mut cur, 'l');
+        assert_eq!(s, "héllo");
+        assert_eq!(cur, 3);
+
+        assert!(backspace_at(&mut s, &mut cur));
+        assert_eq!(s, "hélo");
+        assert_eq!(cur, 2);
+
+        assert!(delete_at(&mut s, &mut cur));
+        assert_eq!(s, "héo");
+        assert_eq!(cur, 2);
+
+        cur = 0;
+        assert!(!backspace_at(&mut s, &mut cur));
+        cur = 3;
+        assert!(!delete_at(&mut s, &mut cur));
+    }
 }

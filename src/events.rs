@@ -1,7 +1,7 @@
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::time::Duration;
 
-use crate::state::{Mode, SearchMode};
+use crate::state::{Mode, PromptMode, SearchMode};
 
 pub enum Action {
     Up,
@@ -9,6 +9,11 @@ pub enum Action {
     FastUp,
     FastDown,
     GoToLine,
+    NewFile,
+    NewDir,
+    Rename,
+    DeleteEntry,
+    ToggleActionMenu,
     Left,
     Right,
     Home,
@@ -45,6 +50,7 @@ pub fn poll_action(
     mode: Mode,
     search_mode: SearchMode,
     goto_line_active: bool,
+    prompt_mode: PromptMode,
 ) -> std::io::Result<Action> {
     if !event::poll(timeout)? {
         return Ok(Action::None);
@@ -55,6 +61,51 @@ pub fn poll_action(
             if key.kind == KeyEventKind::Release {
                 return Ok(Action::None);
             }
+            if prompt_mode == PromptMode::Actions {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                return match key.code {
+                    KeyCode::Char('e') if !ctrl && !alt => Ok(Action::Edit),
+                    KeyCode::Char('E') if !ctrl && !alt => Ok(Action::ExternalEdit),
+                    KeyCode::Char('n') if !ctrl && !alt => Ok(Action::NewFile),
+                    KeyCode::Char('N') if !ctrl && !alt => Ok(Action::NewDir),
+                    KeyCode::Char('r') if !ctrl && !alt => Ok(Action::Rename),
+                    KeyCode::Char('d') if !ctrl && !alt => Ok(Action::DeleteEntry),
+                    KeyCode::Enter if ctrl => Ok(Action::Cancel),
+                    KeyCode::Enter => Ok(Action::Open),
+                    KeyCode::Char('l') if !ctrl && !alt => Ok(Action::Open),
+                    KeyCode::Char('a') if !ctrl && !alt => Ok(Action::Cancel),
+                    KeyCode::Esc => Ok(Action::Cancel),
+                    _ => Ok(Action::None),
+                };
+            }
+            if prompt_mode == PromptMode::Confirm {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                return match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl && !alt => Ok(Action::Open),
+                    KeyCode::Char('n') | KeyCode::Char('N') if !ctrl && !alt => Ok(Action::Cancel),
+                    KeyCode::Esc => Ok(Action::Cancel),
+                    _ => Ok(Action::None),
+                };
+            }
+            if prompt_mode == PromptMode::Text {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                return match key.code {
+                    KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                        Ok(Action::Char(c))
+                    }
+                    KeyCode::Backspace => Ok(Action::Back),
+                    KeyCode::Delete => Ok(Action::Delete),
+                    KeyCode::Left => Ok(Action::Left),
+                    KeyCode::Right => Ok(Action::Right),
+                    KeyCode::Home => Ok(Action::Home),
+                    KeyCode::End => Ok(Action::End),
+                    KeyCode::Enter => Ok(Action::Open),
+                    KeyCode::Esc => Ok(Action::Cancel),
+                    _ => Ok(Action::None),
+                };
+            }
             if goto_line_active {
                 let allow_colon = mode == Mode::Edit;
                 return match key.code {
@@ -62,6 +113,11 @@ pub fn poll_action(
                         Ok(Action::Char(c))
                     }
                     KeyCode::Backspace => Ok(Action::Back),
+                    KeyCode::Delete => Ok(Action::Delete),
+                    KeyCode::Left => Ok(Action::Left),
+                    KeyCode::Right => Ok(Action::Right),
+                    KeyCode::Home => Ok(Action::Home),
+                    KeyCode::End => Ok(Action::End),
                     KeyCode::Enter => Ok(Action::Open),
                     KeyCode::Esc => Ok(Action::Cancel),
                     _ => Ok(Action::None),
@@ -76,6 +132,11 @@ pub fn poll_action(
                     },
                     KeyCode::Char(c) => Ok(Action::Char(c)),
                     KeyCode::Backspace => Ok(Action::Back),
+                    KeyCode::Delete => Ok(Action::Delete),
+                    KeyCode::Left => Ok(Action::Left),
+                    KeyCode::Right => Ok(Action::Right),
+                    KeyCode::Home => Ok(Action::Home),
+                    KeyCode::End => Ok(Action::End),
                     KeyCode::Enter => Ok(Action::Open),
                     KeyCode::Esc => Ok(Action::Cancel),
                     KeyCode::Up => Ok(Action::Up),
@@ -147,9 +208,15 @@ pub fn poll_action(
                         KeyCode::PageDown => Ok(Action::FastDown),
                         KeyCode::Up | KeyCode::Char('k') => Ok(Action::Up),
                         KeyCode::Down | KeyCode::Char('j') => Ok(Action::Down),
+                        KeyCode::Enter if ctrl => Ok(Action::ToggleActionMenu),
                         KeyCode::Enter | KeyCode::Char('l') => Ok(Action::Open),
+                        KeyCode::Char('a') => Ok(Action::ToggleActionMenu),
                         KeyCode::Char('e') => Ok(Action::Edit),
                         KeyCode::Char('E') => Ok(Action::ExternalEdit),
+                        KeyCode::Char('n') => Ok(Action::NewFile),
+                        KeyCode::Char('N') => Ok(Action::NewDir),
+                        KeyCode::Char('r') => Ok(Action::Rename),
+                        KeyCode::Char('d') => Ok(Action::DeleteEntry),
                         KeyCode::Char('q') => Ok(Action::Quit),
                         KeyCode::Esc => Ok(Action::ParentDir),
                         KeyCode::Char('f') => Ok(Action::ActivateSearch),

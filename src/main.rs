@@ -36,20 +36,23 @@ fn main() -> io::Result<()> {
             println!("  -v, -V, --version  Show version");
             println!();
             println!("Keys:");
-            println!("  \u{2191}\u{2193}/j/k       Move / scroll");
+            println!("  \u{2191}\u{2193}/j/k            Move / scroll");
             println!("  Ctrl+\u{2191}\u{2193}/PgUp/Dn  Fast scroll (10 lines)");
-            println!("  Enter/l      Open directory or file");
-            println!("  Esc          Parent directory / exit mode");
-            println!("  e            Quick edit file (built-in)");
-            println!("  E            Edit file in $EDITOR / edit");
-            println!("  g            Git status / cycle diffs");
-            println!("  Ctrl+G / :   Go to line (line[:col] in Edit)");
-            println!("  w            Toggle wrap / unwrap in Viewer");
-            println!("  q            Quit (Browse mode)");
-            println!("  f            File name search");
-            println!("  /            Text content search");
-            println!("  Alt+c        Toggle case sensitivity");
-            println!("  Alt+w        Toggle whole word");
+            println!("  Enter/l           Open directory or file");
+            println!("  Esc               Parent directory / exit mode");
+            println!("  e                 Quick edit file (built-in)");
+            println!("  E                 Edit file in $EDITOR / edit");
+            println!("  a / Ctrl+Enter    Action menu for selected entry");
+            println!("  n / N             New file (trailing / for dir) / new folder");
+            println!("  r / d             Rename / delete (with confirm)");
+            println!("  g                 Git status / cycle diffs");
+            println!("  Ctrl+G / :        Go to line ([line][:col] in Edit)");
+            println!("  w                 Toggle wrap / unwrap in Viewer");
+            println!("  q                 Quit (Browse mode)");
+            println!("  f                 File name search");
+            println!("  /                 Text content search");
+            println!("  Alt+c             Toggle case sensitivity");
+            println!("  Alt+w             Toggle whole word");
             return Ok(());
         }
         if first == "--version" || first == "-v" || first == "-V" {

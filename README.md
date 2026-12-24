@@ -71,6 +71,9 @@ peek --version          # show version
 | `Esc`                 | Parent dir (remembers child) | Exit viewer / back to git  | Exit (prompts if unsaved) | Exit to browse        |
 | `e`                   | Quick edit file (built-in) | Quick edit at current line   | —                         | —                     |
 | `E`                   | Edit in `$EDITOR` / `edit` | Edit in `$EDITOR` / `edit`   | —                         | —                     |
+| `a` (`Ctrl+Enter`)    | Action menu (bottom strip) | —                            | —                         | —                     |
+| `n` / `N`             | New file / new folder      | —                            | —                         | —                     |
+| `r` / `d`             | Rename / delete (confirm)  | —                            | —                         | —                     |
 | `g`                   | Enter git status           | Cycle diffs / show file      | —                         | Exit to browse        |
 | `Ctrl+G` (`:` in View) | —                         | Go to line number            | Go to `[line][:col]`      | —                     |
 | `w` (`←`/`→` `h`/`l`) | —                         | Toggle wrap / pan horizontally | —                       | —                     |

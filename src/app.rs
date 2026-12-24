@@ -13,7 +13,11 @@ use ratatui::backend::CrosstermBackend;
 use crate::buffer::TextBuffer;
 use crate::editor;
 use crate::events::{self, Action};
-use crate::state::{AppState, Mode, SearchMode, SearchResult, ViewDiffState};
+use crate::filesystem;
+use crate::state::{
+    AppState, FilePrompt, Mode, SearchMode, SearchResult, ViewDiffState, backspace_at, delete_at,
+    insert_char_at,
+};
 use crate::ui;
 use crate::viewer;
 
@@ -33,6 +37,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             state.mode,
             state.search_mode,
             state.goto_line_active,
+            state.prompt_mode(),
         )?;
 
         match action {
@@ -40,8 +45,19 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 break;
             }
             Action::Back => {
+                if !matches!(state.file_prompt, FilePrompt::None) {
+                    match &mut state.file_prompt {
+                        FilePrompt::NewFile { input, cursor }
+                        | FilePrompt::NewDir { input, cursor }
+                        | FilePrompt::Rename { input, cursor, .. } => {
+                            backspace_at(input, cursor);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 if state.goto_line_active {
-                    state.goto_line_query.pop();
+                    backspace_at(&mut state.goto_line_query, &mut state.goto_line_cursor);
                     continue;
                 }
                 if state.mode == Mode::Edit {
@@ -55,8 +71,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 if state.search_mode != SearchMode::Off {
                     if state.search_query.is_empty() {
                         state.cancel_search();
-                    } else {
-                        state.search_query.pop();
+                    } else if backspace_at(&mut state.search_query, &mut state.search_cursor) {
                         match state.search_mode {
                             SearchMode::FileName => {
                                 if !state.search_query.is_empty() {
@@ -91,9 +106,12 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 }
             }
             Action::Cancel => {
-                if state.goto_line_active {
+                if !matches!(state.file_prompt, FilePrompt::None) {
+                    state.file_prompt = FilePrompt::None;
+                } else if state.goto_line_active {
                     state.goto_line_active = false;
                     state.goto_line_query.clear();
+                    state.goto_line_cursor = 0;
                 } else if state.search_mode != SearchMode::Off {
                     state.cancel_search();
                 }
@@ -127,10 +145,73 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     state.mode = Mode::Browse;
                 }
             }
+            Action::ToggleActionMenu => {
+                if state.mode == Mode::Browse && state.search_mode == SearchMode::Off {
+                    state.error_message = None;
+                    state.file_prompt = if state.file_prompt == FilePrompt::ActionMenu {
+                        FilePrompt::None
+                    } else {
+                        FilePrompt::ActionMenu
+                    };
+                }
+            }
+            Action::NewFile => {
+                if state.mode == Mode::Browse && state.search_mode == SearchMode::Off {
+                    state.error_message = None;
+                    state.file_prompt = FilePrompt::NewFile {
+                        input: String::new(),
+                        cursor: 0,
+                    };
+                }
+            }
+            Action::NewDir => {
+                if state.mode == Mode::Browse && state.search_mode == SearchMode::Off {
+                    state.error_message = None;
+                    state.file_prompt = FilePrompt::NewDir {
+                        input: String::new(),
+                        cursor: 0,
+                    };
+                }
+            }
+            Action::Rename => {
+                if state.mode == Mode::Browse
+                    && state.search_mode == SearchMode::Off
+                    && let Some(entry) = state.selected_entry().cloned()
+                {
+                    if entry.name == ".git" {
+                        state.error_message = Some("Cannot rename .git".to_string());
+                    } else {
+                        state.error_message = None;
+                        let cursor = entry.name.chars().count();
+                        state.file_prompt = FilePrompt::Rename {
+                            original: entry.name.clone(),
+                            input: entry.name,
+                            cursor,
+                        };
+                    }
+                }
+            }
+            Action::DeleteEntry => {
+                if state.mode == Mode::Browse
+                    && state.search_mode == SearchMode::Off
+                    && let Some(entry) = state.selected_entry().cloned()
+                {
+                    if entry.name == ".git" {
+                        state.error_message = Some("Cannot delete .git".to_string());
+                    } else {
+                        state.error_message = None;
+                        state.file_prompt = FilePrompt::ConfirmDelete {
+                            name: entry.name,
+                            is_dir: entry.is_dir && !entry.is_symlink,
+                        };
+                    }
+                }
+            }
             Action::GoToLine => {
                 if state.mode == Mode::View && !state.view_is_binary {
                     state.goto_line_active = true;
                     state.goto_line_query.clear();
+                    state.goto_line_cursor = 0;
                     state.error_message = None;
                 } else if state.mode == Mode::Edit
                     && let Some(buf) = state.edit_buffer.as_ref()
@@ -138,6 +219,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 {
                     state.goto_line_active = true;
                     state.goto_line_query.clear();
+                    state.goto_line_cursor = 0;
                 }
             }
             Action::FastUp => {
@@ -217,7 +299,20 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 }
             }
             Action::Left => {
-                if state.mode == Mode::Edit {
+                if !matches!(state.file_prompt, FilePrompt::None) {
+                    match &mut state.file_prompt {
+                        FilePrompt::NewFile { cursor, .. }
+                        | FilePrompt::NewDir { cursor, .. }
+                        | FilePrompt::Rename { cursor, .. } => {
+                            *cursor = cursor.saturating_sub(1);
+                        }
+                        _ => {}
+                    }
+                } else if state.goto_line_active {
+                    state.goto_line_cursor = state.goto_line_cursor.saturating_sub(1);
+                } else if state.search_mode != SearchMode::Off {
+                    state.search_cursor = state.search_cursor.saturating_sub(1);
+                } else if state.mode == Mode::Edit {
                     if let Some(buf) = state.edit_buffer.as_mut()
                         && !buf.confirm_exit
                     {
@@ -228,7 +323,23 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 }
             }
             Action::Right => {
-                if state.mode == Mode::Edit {
+                if !matches!(state.file_prompt, FilePrompt::None) {
+                    match &mut state.file_prompt {
+                        FilePrompt::NewFile { input, cursor }
+                        | FilePrompt::NewDir { input, cursor }
+                        | FilePrompt::Rename { input, cursor, .. } => {
+                            let len = input.chars().count();
+                            *cursor = (*cursor + 1).min(len);
+                        }
+                        _ => {}
+                    }
+                } else if state.goto_line_active {
+                    let len = state.goto_line_query.chars().count();
+                    state.goto_line_cursor = (state.goto_line_cursor + 1).min(len);
+                } else if state.search_mode != SearchMode::Off {
+                    let len = state.search_query.chars().count();
+                    state.search_cursor = (state.search_cursor + 1).min(len);
+                } else if state.mode == Mode::Edit {
                     if let Some(buf) = state.edit_buffer.as_mut()
                         && !buf.confirm_exit
                     {
@@ -244,7 +355,20 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 }
             }
             Action::Home => {
-                if let Some(buf) = state.edit_buffer.as_mut()
+                if !matches!(state.file_prompt, FilePrompt::None) {
+                    match &mut state.file_prompt {
+                        FilePrompt::NewFile { cursor, .. }
+                        | FilePrompt::NewDir { cursor, .. }
+                        | FilePrompt::Rename { cursor, .. } => {
+                            *cursor = 0;
+                        }
+                        _ => {}
+                    }
+                } else if state.goto_line_active {
+                    state.goto_line_cursor = 0;
+                } else if state.search_mode != SearchMode::Off {
+                    state.search_cursor = 0;
+                } else if let Some(buf) = state.edit_buffer.as_mut()
                     && state.mode == Mode::Edit
                     && !buf.confirm_exit
                 {
@@ -252,7 +376,20 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 }
             }
             Action::End => {
-                if let Some(buf) = state.edit_buffer.as_mut()
+                if !matches!(state.file_prompt, FilePrompt::None) {
+                    match &mut state.file_prompt {
+                        FilePrompt::NewFile { input, cursor }
+                        | FilePrompt::NewDir { input, cursor }
+                        | FilePrompt::Rename { input, cursor, .. } => {
+                            *cursor = input.chars().count();
+                        }
+                        _ => {}
+                    }
+                } else if state.goto_line_active {
+                    state.goto_line_cursor = state.goto_line_query.chars().count();
+                } else if state.search_mode != SearchMode::Off {
+                    state.search_cursor = state.search_query.chars().count();
+                } else if let Some(buf) = state.edit_buffer.as_mut()
                     && state.mode == Mode::Edit
                     && !buf.confirm_exit
                 {
@@ -300,7 +437,51 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 }
             }
             Action::Delete => {
-                if let Some(buf) = state.edit_buffer.as_mut()
+                if !matches!(state.file_prompt, FilePrompt::None) {
+                    match &mut state.file_prompt {
+                        FilePrompt::NewFile { input, cursor }
+                        | FilePrompt::NewDir { input, cursor }
+                        | FilePrompt::Rename { input, cursor, .. } => {
+                            delete_at(input, cursor);
+                        }
+                        _ => {}
+                    }
+                } else if state.goto_line_active {
+                    delete_at(&mut state.goto_line_query, &mut state.goto_line_cursor);
+                } else if state.search_mode != SearchMode::Off {
+                    if delete_at(&mut state.search_query, &mut state.search_cursor) {
+                        match state.search_mode {
+                            SearchMode::FileName => {
+                                if !state.search_query.is_empty() {
+                                    let results = run_file_search(
+                                        &state.search_query,
+                                        &state.current_path,
+                                        state.case_sensitive,
+                                        state.whole_word,
+                                    );
+                                    state.populate_search_results(results);
+                                } else {
+                                    state.populate_search_results(Vec::new());
+                                }
+                            }
+                            SearchMode::RepoContent => {
+                                if !state.search_query.is_empty() {
+                                    let results = run_content_search(
+                                        &state.search_query,
+                                        &state.current_path,
+                                        state.case_sensitive,
+                                        state.whole_word,
+                                    );
+                                    state.populate_search_results(results);
+                                } else {
+                                    state.populate_search_results(Vec::new());
+                                }
+                            }
+                            SearchMode::InFile => state.update_infile_search(),
+                            _ => {}
+                        }
+                    }
+                } else if let Some(buf) = state.edit_buffer.as_mut()
                     && state.mode == Mode::Edit
                     && !buf.confirm_exit
                 {
@@ -333,6 +514,17 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 }
             }
             Action::Open => {
+                if state.file_prompt == FilePrompt::ActionMenu {
+                    state.file_prompt = FilePrompt::None;
+                    if state.mode == Mode::Browse {
+                        handle_open(&mut state)?;
+                    }
+                    continue;
+                }
+                if !matches!(state.file_prompt, FilePrompt::None) {
+                    apply_file_prompt(&mut state);
+                    continue;
+                }
                 if state.goto_line_active {
                     if let Some((line_opt, col_opt)) = parse_goto_target(&state.goto_line_query) {
                         if state.mode == Mode::Edit {
@@ -348,6 +540,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     }
                     state.goto_line_active = false;
                     state.goto_line_query.clear();
+                    state.goto_line_cursor = 0;
                     continue;
                 }
                 if state.mode == Mode::Edit {
@@ -375,6 +568,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                             open_entry(&mut state, result.path)?;
                             state.search_mode = SearchMode::InFile;
                             state.search_query = query;
+                            state.search_cursor = state.search_query.chars().count();
                             state.case_sensitive = cs;
                             state.whole_word = ww;
                             state.update_infile_search();
@@ -390,6 +584,17 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 }
             }
             Action::Char(c) => {
+                if !matches!(state.file_prompt, FilePrompt::None) {
+                    match &mut state.file_prompt {
+                        FilePrompt::NewFile { input, cursor }
+                        | FilePrompt::NewDir { input, cursor }
+                        | FilePrompt::Rename { input, cursor, .. } => {
+                            insert_char_at(input, cursor, c);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 if state.goto_line_active {
                     let allow = if c == ':' {
                         state.mode == Mode::Edit && !state.goto_line_query.contains(':')
@@ -397,7 +602,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         c.is_ascii_digit()
                     };
                     if allow && state.goto_line_query.len() < 16 {
-                        state.goto_line_query.push(c);
+                        insert_char_at(&mut state.goto_line_query, &mut state.goto_line_cursor, c);
                     }
                     continue;
                 }
@@ -430,7 +635,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         exit_edit_mode(&mut state);
                     }
                 } else if state.search_mode != SearchMode::Off {
-                    state.search_query.push(c);
+                    insert_char_at(&mut state.search_query, &mut state.search_cursor, c);
                     match state.search_mode {
                         SearchMode::FileName => {
                             let results = run_file_search(
@@ -473,6 +678,12 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 }
             }
             Action::Edit => {
+                if state.file_prompt == FilePrompt::ActionMenu {
+                    if state.selected_entry().is_none_or(|e| e.is_dir) {
+                        continue;
+                    }
+                    state.file_prompt = FilePrompt::None;
+                }
                 if state.search_mode == SearchMode::Off {
                     let is_all_diff = state
                         .view_file_status
@@ -489,6 +700,12 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 }
             }
             Action::ExternalEdit => {
+                if state.file_prompt == FilePrompt::ActionMenu {
+                    if state.selected_entry().is_none_or(|e| e.is_dir) {
+                        continue;
+                    }
+                    state.file_prompt = FilePrompt::None;
+                }
                 if state.search_mode == SearchMode::Off {
                     let is_all_diff = state
                         .view_file_status
@@ -1173,6 +1390,42 @@ fn handle_edit(
     };
 
     edit_file(&filepath, state, terminal)
+}
+
+fn apply_file_prompt(state: &mut AppState) {
+    let prompt = std::mem::replace(&mut state.file_prompt, FilePrompt::None);
+    let result = match prompt {
+        FilePrompt::None | FilePrompt::ActionMenu => return,
+        FilePrompt::NewFile { input, .. } => {
+            filesystem::create_file_or_dir(&state.current_path, &input, false).map(Some)
+        }
+        FilePrompt::NewDir { input, .. } => {
+            filesystem::create_file_or_dir(&state.current_path, &input, true).map(Some)
+        }
+        FilePrompt::Rename {
+            original, input, ..
+        } => filesystem::rename_entry(&state.current_path, &original, &input).map(Some),
+        FilePrompt::ConfirmDelete { name, .. } => {
+            filesystem::delete_entry(&state.current_path, &name).map(|()| None)
+        }
+    };
+
+    match result {
+        Ok(select_name) => {
+            if let Err(e) = state.refresh() {
+                state.error_message = Some(format!("Refresh failed: {}", e));
+                return;
+            }
+            if let Some(name) = select_name
+                && let Some(pos) = state.entries.iter().position(|e| e.name == name)
+            {
+                state.selected_index = pos;
+            }
+        }
+        Err(e) => {
+            state.error_message = Some(e.to_string());
+        }
+    }
 }
 
 fn handle_builtin_edit(state: &mut AppState) {

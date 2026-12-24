@@ -7,7 +7,7 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::state::{AppState, GitCategory, Mode, SearchMode, ViewDiffState};
+use crate::state::{AppState, FilePrompt, GitCategory, Mode, SearchMode, ViewDiffState};
 use crate::theme;
 
 pub fn render(frame: &mut Frame, state: &mut AppState) {
@@ -122,10 +122,44 @@ fn apply_vertical_padding(inner: Rect) -> Rect {
     }
 }
 
+fn input_window(text: &str, cursor_char: usize, max_width: usize) -> (String, usize) {
+    use crate::buffer::TAB_WIDTH;
+    use unicode_width::UnicodeWidthChar;
+
+    if max_width == 0 {
+        return (String::new(), 0);
+    }
+
+    let total_w = theme::display_width_with_tabs(text);
+    let mut cursor_col = 0usize;
+    for c in text.chars().take(cursor_char) {
+        if c == '\t' {
+            cursor_col += TAB_WIDTH - (cursor_col % TAB_WIDTH);
+        } else {
+            cursor_col += c.width().unwrap_or(0);
+        }
+    }
+
+    if total_w <= max_width {
+        let expanded = slice_by_display_width(text, 0, max_width);
+        return (expanded, cursor_col);
+    }
+
+    let start_col = if cursor_col >= max_width {
+        cursor_col.saturating_sub(max_width.saturating_sub(1))
+    } else {
+        0
+    };
+    let visible = slice_by_display_width(text, start_col, max_width);
+    let cursor_offset = cursor_col.saturating_sub(start_col).min(max_width);
+    (visible, cursor_offset)
+}
+
 fn render_goto_line_bar(
     frame: &mut Frame,
     area: Rect,
     query: &str,
+    cursor: usize,
     max_lines: usize,
     allow_col: bool,
 ) {
@@ -141,13 +175,15 @@ fn render_goto_line_bar(
     };
     let prompt_w = prompt.width();
     let hint_w = hint.width();
-    let query_w = query.width();
+    let query_budget = (area.width as usize).saturating_sub(prompt_w + hint_w + 1);
+    let (visible_query, cursor_offset) = input_window(query, cursor, query_budget);
+    let query_w = visible_query.width();
     let gap = (area.width as usize).saturating_sub(prompt_w + query_w + hint_w);
 
     let line = Line::from(vec![
         Span::styled(prompt, theme::accent_style()),
         Span::styled(
-            query,
+            visible_query,
             Style::new()
                 .fg(theme::SELECT_FG)
                 .add_modifier(Modifier::BOLD),
@@ -161,7 +197,7 @@ fn render_goto_line_bar(
         let cursor_x = area
             .x
             .saturating_add(prompt_w as u16)
-            .saturating_add(query_w as u16)
+            .saturating_add(cursor_offset as u16)
             .min(area.x + area.width.saturating_sub(1));
         frame.set_cursor_position(Position {
             x: cursor_x,
@@ -207,23 +243,35 @@ fn render_browse(frame: &mut Frame, state: &mut AppState) {
 }
 
 fn render_browse_list_screen(frame: &mut Frame, area: Rect, state: &mut AppState) {
-    let can_edit = state.selected_entry().is_some_and(|e| !e.is_dir);
     let at_root = state.current_path == state.root_path;
+    let prompt_active = !matches!(state.file_prompt, FilePrompt::None);
+    let is_text_prompt = matches!(
+        state.file_prompt,
+        FilePrompt::NewFile { .. } | FilePrompt::NewDir { .. } | FilePrompt::Rename { .. }
+    );
+    let is_action_menu = state.file_prompt == FilePrompt::ActionMenu;
+    let is_confirm_delete = matches!(state.file_prompt, FilePrompt::ConfirmDelete { .. });
 
-    let mut shortcuts = vec![("↑↓", "Move"), ("Enter", "Open")];
-    if !at_root {
-        shortcuts.push(("Esc", "Parent"));
-    }
-    if can_edit {
-        shortcuts.push(("e", "Edit"));
-        shortcuts.push(("E", "Ext"));
-    }
-    if state.is_git_repo {
-        shortcuts.push(("g", "Git"));
-    }
-    shortcuts.push(("f", "Files"));
-    shortcuts.push(("/", "Text"));
-    shortcuts.push(("q", "Quit"));
+    let shortcuts: Vec<(&str, &str)> = if is_confirm_delete {
+        vec![("y", "Delete"), ("n/Esc", "Cancel")]
+    } else if is_action_menu {
+        vec![("a/Esc", "Close")]
+    } else if is_text_prompt {
+        vec![("Enter", "Confirm"), ("Esc", "Cancel")]
+    } else {
+        let mut s = vec![("↑↓", "Move"), ("Enter", "Open")];
+        if !at_root {
+            s.push(("Esc", "Parent"));
+        }
+        s.push(("a", "Actions"));
+        if state.is_git_repo {
+            s.push(("g", "Git"));
+        }
+        s.push(("f", "Files"));
+        s.push(("/", "Text"));
+        s.push(("q", "Quit"));
+        s
+    };
 
     // Right title: [branch]  BROWSE  pos/total
     let mut right_spans: Vec<Span> = vec![Span::raw(" ")];
@@ -259,47 +307,227 @@ fn render_browse_list_screen(frame: &mut Frame, area: Rect, state: &mut AppState
     ]);
     let right_title = Line::from(right_spans);
 
+    let border_color = if is_confirm_delete {
+        theme::ERROR
+    } else if prompt_active {
+        theme::ACCENT_DIM
+    } else {
+        theme::BORDER
+    };
+
     let block = make_frame_block(
         left_title,
         right_title,
         &shortcuts,
         area.width,
-        theme::BORDER,
+        border_color,
     );
-    let inner = apply_vertical_padding(block.inner(area));
+    let raw_inner = block.inner(area);
     frame.render_widget(block, area);
+
+    let inner = if is_text_prompt {
+        if raw_inner.height >= 8 {
+            Rect {
+                x: raw_inner.x,
+                y: raw_inner.y,
+                width: raw_inner.width,
+                height: raw_inner.height - 1,
+            }
+        } else {
+            raw_inner
+        }
+    } else {
+        apply_vertical_padding(raw_inner)
+    };
 
     if inner.height == 0 || inner.width == 0 {
         return;
     }
 
-    let show_error_bar = state.error_message.is_some() && !state.entries.is_empty();
-    let chunks = if show_error_bar && inner.height >= 2 {
-        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner)
-    } else {
-        Layout::vertical([Constraint::Fill(1)]).split(inner)
-    };
+    let has_top_bar = is_text_prompt && inner.height >= 3;
+    let show_bottom_bar = is_confirm_delete
+        || is_action_menu
+        || (state.error_message.is_some() && !state.entries.is_empty());
+    let min_height_for_bottom = if has_top_bar { 4 } else { 2 };
+    let has_bottom_bar = show_bottom_bar && inner.height >= min_height_for_bottom;
 
-    state.ensure_visible(chunks[0].height as usize);
-    render_browse_entries(frame, chunks[0], state);
+    let mut constraints = Vec::new();
+    if has_top_bar {
+        constraints.push(Constraint::Length(1));
+        constraints.push(Constraint::Length(1));
+    }
+    constraints.push(Constraint::Fill(1));
+    if has_bottom_bar {
+        constraints.push(Constraint::Length(1));
+    }
 
-    if show_error_bar && chunks.len() > 1 {
-        let bar_area = chunks[1];
-        if let Some(err) = &state.error_message {
-            let text = format!(" ! {}", err);
+    let chunks = Layout::vertical(constraints).split(inner);
+    let mut cidx = 0;
+
+    if has_top_bar {
+        let (prompt, input, cursor, hint) = match &state.file_prompt {
+            FilePrompt::NewFile { input, cursor } => (
+                " New file: ",
+                input.as_str(),
+                *cursor,
+                "end with / for folder ",
+            ),
+            FilePrompt::NewDir { input, cursor } => (" New folder: ", input.as_str(), *cursor, ""),
+            FilePrompt::Rename { input, cursor, .. } => {
+                (" Rename to: ", input.as_str(), *cursor, "")
+            }
+            _ => (" ", "", 0, ""),
+        };
+        render_file_input_bar(frame, chunks[cidx], prompt, input, cursor, hint);
+        cidx += 1;
+        render_divider(frame, chunks[cidx]);
+        cidx += 1;
+    }
+
+    let list_area = chunks[cidx];
+    cidx += 1;
+
+    state.ensure_visible(list_area.height as usize);
+    render_browse_entries(frame, list_area, state);
+
+    if has_bottom_bar && cidx < chunks.len() {
+        let bar_area = chunks[cidx];
+        if is_action_menu {
+            render_action_menu_bar(frame, bar_area, state);
+        } else {
+            let (text, fg) = if let FilePrompt::ConfirmDelete { name, is_dir } = &state.file_prompt
+            {
+                let msg = if *is_dir {
+                    format!(
+                        " Delete folder \"{}/\" and all contents?  [y] Delete   [n/Esc] Cancel",
+                        name
+                    )
+                } else {
+                    format!(" Delete \"{}\"?  [y] Delete   [n/Esc] Cancel", name)
+                };
+                (msg, theme::ERROR)
+            } else if let Some(err) = &state.error_message {
+                (format!(" ! {}", err), theme::ERROR)
+            } else {
+                (String::new(), theme::MUTED)
+            };
             let pad = (bar_area.width as usize).saturating_sub(text.width());
             let line = Line::from(vec![
                 Span::styled(
                     text,
                     Style::new()
                         .bg(Color::Indexed(236))
-                        .fg(theme::ERROR)
+                        .fg(fg)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(" ".repeat(pad), Style::new().bg(Color::Indexed(236))),
             ]);
             frame.render_widget(Paragraph::new(line), bar_area);
         }
+    }
+}
+
+fn render_action_menu_bar(frame: &mut Frame, area: Rect, state: &AppState) {
+    let bg = Color::Indexed(236);
+    let bg_style = Style::new().bg(bg);
+    let key_style = Style::new()
+        .bg(bg)
+        .fg(theme::BRANCH)
+        .add_modifier(Modifier::BOLD);
+    let desc_style = Style::new().bg(bg).fg(theme::TEXT);
+
+    let mut actions: Vec<(&str, &str)> = Vec::new();
+    let title = if let Some(entry) = state.selected_entry() {
+        if entry.is_dir {
+            actions.push(("Enter", "Open"));
+        } else {
+            actions.push(("e", "Edit"));
+            actions.push(("E", "Ext"));
+        }
+        if entry.name != ".git" {
+            actions.push(("r", "Rename"));
+            actions.push(("d", "Delete"));
+        }
+        actions.push(("n", "New"));
+        actions.push(("N", "Folder"));
+        let suffix = if entry.is_dir { "/" } else { "" };
+        format!(" {}{} ", entry.name, suffix)
+    } else {
+        actions.push(("n", "New"));
+        actions.push(("N", "Folder"));
+        " Actions ".to_string()
+    };
+
+    let mut spans: Vec<Span> = vec![Span::styled(
+        theme::truncate_right(&title, (area.width as usize).min(24)),
+        Style::new()
+            .bg(bg)
+            .fg(theme::ACCENT)
+            .add_modifier(Modifier::BOLD),
+    )];
+    let mut used = spans[0].content.width();
+
+    for (key, label) in actions {
+        let item_w = 2 + key.width() + 1 + label.width();
+        if used + item_w + 1 > area.width as usize {
+            break;
+        }
+        spans.push(Span::styled("  ", bg_style));
+        spans.push(Span::styled(key, key_style));
+        spans.push(Span::styled(" ", bg_style));
+        spans.push(Span::styled(label, desc_style));
+        used += item_w;
+    }
+
+    let pad = (area.width as usize).saturating_sub(used);
+    if pad > 0 {
+        spans.push(Span::styled(" ".repeat(pad), bg_style));
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_file_input_bar(
+    frame: &mut Frame,
+    area: Rect,
+    prompt: &str,
+    input: &str,
+    cursor: usize,
+    hint: &str,
+) {
+    let prompt_w = prompt.width();
+    let show_hint = !hint.is_empty() && area.width as usize > prompt_w + hint.width() + 12;
+    let hint_w = if show_hint { hint.width() } else { 0 };
+    let input_budget = (area.width as usize).saturating_sub(prompt_w + hint_w + 1);
+    let (visible_input, cursor_offset) = input_window(input, cursor, input_budget);
+    let visible_w = visible_input.width();
+    let gap = (area.width as usize).saturating_sub(prompt_w + visible_w + hint_w);
+
+    let mut spans = vec![
+        Span::styled(prompt, theme::accent_style()),
+        Span::styled(
+            visible_input,
+            Style::new()
+                .fg(theme::SELECT_FG)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" ".repeat(gap)),
+    ];
+    if show_hint {
+        spans.push(Span::styled(hint, theme::muted_style()));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+
+    if area.width > 0 {
+        let cursor_x = area
+            .x
+            .saturating_add(prompt_w as u16)
+            .saturating_add(cursor_offset as u16)
+            .min(area.x + area.width.saturating_sub(1));
+        frame.set_cursor_position(Position {
+            x: cursor_x,
+            y: area.y,
+        });
     }
 }
 
@@ -515,6 +743,7 @@ fn render_browse_search_screen(frame: &mut Frame, area: Rect, state: &mut AppSta
         chunks[0],
         prompt,
         &state.search_query,
+        state.search_cursor,
         &count_str,
         state.case_sensitive,
         state.whole_word,
@@ -532,6 +761,7 @@ fn render_search_input_bar(
     area: Rect,
     prompt: &str,
     query: &str,
+    cursor: usize,
     count_str: &str,
     case_sensitive: bool,
     whole_word: bool,
@@ -554,7 +784,7 @@ fn render_search_input_bar(
 
     let prompt_w = prompt.width();
     let query_budget = (area.width as usize).saturating_sub(prompt_w + right_w + 1);
-    let visible_query = theme::truncate_left(query, query_budget);
+    let (visible_query, cursor_offset) = input_window(query, cursor, query_budget);
     let visible_q_w = visible_query.width();
     let gap = (area.width as usize).saturating_sub(prompt_w + visible_q_w + right_w);
 
@@ -576,7 +806,7 @@ fn render_search_input_bar(
         let cursor_x = area
             .x
             .saturating_add(prompt_w as u16)
-            .saturating_add(visible_q_w as u16)
+            .saturating_add(cursor_offset as u16)
             .min(area.x + area.width.saturating_sub(1));
         frame.set_cursor_position(Position {
             x: cursor_x,
@@ -798,7 +1028,14 @@ fn render_view(frame: &mut Frame, state: &mut AppState) {
                 } else {
                     state.view_line_count
                 };
-                render_goto_line_bar(frame, chunks[idx], &state.goto_line_query, total, false);
+                render_goto_line_bar(
+                    frame,
+                    chunks[idx],
+                    &state.goto_line_query,
+                    state.goto_line_cursor,
+                    total,
+                    false,
+                );
             } else {
                 let total = state.search_matches.len();
                 let count_str = if state.search_query.is_empty() {
@@ -813,6 +1050,7 @@ fn render_view(frame: &mut Frame, state: &mut AppState) {
                     chunks[idx],
                     " Find: ",
                     &state.search_query,
+                    state.search_cursor,
                     &count_str,
                     state.case_sensitive,
                     state.whole_word,
@@ -1753,6 +1991,7 @@ fn render_edit(frame: &mut Frame, state: &mut AppState) {
             frame,
             chunks[cidx],
             &state.goto_line_query,
+            state.goto_line_cursor,
             buf.line_count(),
             true,
         );
