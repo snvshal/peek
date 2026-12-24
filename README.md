@@ -1,18 +1,15 @@
 # peek
 
-Minimal, fast terminal file explorer — navigate directories and view files inline with live search (file name and text content). Delegates editing to `$EDITOR`.
+Minimal, fast terminal file explorer — navigate directories, view files and diffs inline with live search, and edit directly inside `peek` (or delegate to `$EDITOR` / `microsoft/edit`).
 
 ```
-┌──────────────────────────────────────┐
-│ ~/projects  [main]                   │
-├──────────────────────────────────────┤
-│ > src/                               │
-│   Cargo.toml                         │
-│   README.md                          │
-├──────────────────────────────────────┤
-│ ↑↓ Move  Enter Open  Esc Parent      │
-│ e Edit  g Git  f Find  / Find  q Quit│
-└──────────────────────────────────────┘
+╭─ ~/projects ──────────────────────────── [main]  BROWSE  1/3 ─╮
+│                                                               │
+│ ▌ ▸ src/                                                      │
+│     Cargo.toml                                          182 B │
+│     README.md                                          5.0 KB │
+│                                                               │
+╰─ ↑↓ Move  Enter Open  e Edit  E Ext  g Git  f Files  / Text ──╯
 ```
 
 ## Install
@@ -66,18 +63,29 @@ peek --version          # show version
 
 ## Keys
 
-| Key             | Browse mode                | Viewer mode                  | Git status mode       |
-| --------------- | -------------------------- | ---------------------------- | --------------------- |
-| `↑`/`↓` `j`/`k` | Move selection             | Scroll / cycle matches       | Move selection        |
-| `Enter` `l`     | Open dir / view file       | —                            | Show diff / combined  |
-| `Esc`           | Parent dir (not at root)   | Exit viewer / back to git    | Exit to browse        |
-| `e`             | Edit file in `$EDITOR`     | Edit viewed file             | —                     |
-| `g`             | Enter git status           | Cycle diffs / show file      | Exit to browse        |
-| `q`             | Quit                       | Exit viewer                  | Quit                  |
-| `f`             | File name search (live)    | —                            | —                     |
-| `/`             | Text content search (live) | In-file search (live)        | —                     |
-| `Alt+c`         | Toggle case sensitivity    | Toggle case sensitivity      | —                     |
-| `Alt+w`         | Toggle whole word          | Toggle whole word            | —                     |
+| Key                   | Browse mode                | Viewer / Diff mode           | Quick Edit mode           | Git status mode       |
+| --------------------- | -------------------------- | ---------------------------- | ------------------------- | --------------------- |
+| `↑`/`↓` `j`/`k`       | Move selection             | Scroll / cycle matches       | Move cursor               | Move selection        |
+| `Ctrl+↑`/`↓` `PgUp`/`PgDn` | Jump 10 rows          | Scroll 10 lines              | Jump page / 10 lines      | Jump 10 rows          |
+| `Enter` `l`           | Open dir / view file       | —                            | Newline (auto-indent)     | Show diff / combined  |
+| `Esc`                 | Parent dir (remembers child) | Exit viewer / back to git  | Exit (prompts if unsaved) | Exit to browse        |
+| `e`                   | Quick edit file (built-in) | Quick edit at current line   | —                         | —                     |
+| `E`                   | Edit in `$EDITOR` / `edit` | Edit in `$EDITOR` / `edit`   | —                         | —                     |
+| `g`                   | Enter git status           | Cycle diffs / show file      | —                         | Exit to browse        |
+| `Ctrl+G` (`:` in View) | —                         | Go to line number            | Go to `[line][:col]`      | —                     |
+| `w` (`←`/`→` `h`/`l`) | —                         | Toggle wrap / pan horizontally | —                       | —                     |
+| `Ctrl+S`              | —                          | —                            | Save file                 | —                     |
+| `Ctrl+Z` / `Ctrl+Y`   | —                          | —                            | Undo / Redo               | —                     |
+| `q`                   | Quit                       | — (`Esc` exits)              | (types `q`; `Ctrl+Q` exits w/ prompt) | — (`Esc` exits) |
+| `f`                   | File name search (live)    | —                            | —                         | —                     |
+| `/`                   | Text content search (live) | In-file search (live)        | —                         | —                     |
+| `Alt+c`               | Toggle case sensitivity    | Toggle case sensitivity      | —                         | —                     |
+| `Alt+w`               | Toggle whole word          | Toggle whole word            | —                         | —                     |
+
+## Editing
+
+- **`e` — Built-in Quick Edit**: Opens text files (up to 1 MB) right inside `peek` with line numbers, active-line highlight, horizontal scrolling, auto-indent, `Tab` (4 spaces), smart `Home`, `Ctrl+←`/`→` word jumps, coalesced undo/redo (`Ctrl+Z`/`Ctrl+Y`), `Ctrl+G` go-to-line, and `LF`/`CRLF` preservation. Exits with an unsaved-changes prompt (`y` Save, `n` Discard, `c`/`Esc` Cancel).
+- **`E` — External Editor**: Resolves `$EDITOR` → `$VISUAL` → `edit` → `nano` → `nvim` → `vim` → `vi` (supports quoted paths and arguments like `"C:\Program Files\...\Code.exe" --wait`). Binary, non-UTF-8, or > 1 MB files are refused by `e` with a notice prompting you to press `E`.
 
 ## Search
 
@@ -89,9 +97,11 @@ peek --version          # show version
 
 ## Viewer
 
-- Inline file viewer with line numbers and long-line wrapping.
-- Truncates at 100 KB. Binary files detected and flagged.
+- Inline file viewer with line numbers, dual `old`/`new` diff line numbers, and Unicode-safe wrapping.
+- Press `w` to toggle soft-wrap (`NOWRAP` badge) and use `←`/`→` (`h`/`l`) to pan horizontally.
+- Truncates at 100 KB with a dedicated bottom notice bar. Binary files detected and flagged.
 - Continuation lines show blank padding instead of repeating the line number.
+- Press `Ctrl+G` (or `:` in viewer) to jump to a specific line number (or `line[:col]` in Quick Edit).
 
 ## Git Integration
 
