@@ -409,6 +409,9 @@ impl AppState {
     }
 
     pub fn toggle_hidden(&mut self) {
+        if !crate::filesystem::SUPPORTS_OS_HIDDEN {
+            return;
+        }
         let prev_path = self.selected_entry().map(|e| e.path.clone());
         self.show_hidden = !self.show_hidden;
         if let Err(e) = self.refresh() {

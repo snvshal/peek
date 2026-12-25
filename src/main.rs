@@ -47,7 +47,7 @@ fn main() -> io::Result<()> {
             println!("  a / Ctrl+Enter    Action menu for selected entry");
             println!("  n / N             New file (trailing / for dir) / new folder");
             println!("  r / d             Rename / delete (with confirm)");
-            println!("  .                 Toggle OS-hidden files/folders");
+            println!("  .                 Toggle OS-hidden files/folders (Win/macOS)");
             println!("  g                 Git status / cycle diffs");
             println!("  s                 Stage or unstage file/group (Git mode)");
             println!("  c                 Commit staged changes (Git mode)");

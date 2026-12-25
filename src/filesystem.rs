@@ -54,7 +54,7 @@ fn read_directory_depth(
         let entry_path = entry.path();
 
         let sym_meta = fs::symlink_metadata(&entry_path)?;
-        let is_hidden = is_hidden_entry(&name, &sym_meta);
+        let is_hidden = is_hidden_entry(&sym_meta);
         if !show_hidden && is_hidden {
             continue;
         }
@@ -111,16 +111,26 @@ fn is_executable_impl(_metadata: &fs::Metadata) -> bool {
     false
 }
 
+pub const SUPPORTS_OS_HIDDEN: bool = cfg!(any(windows, target_os = "macos"));
+
 #[cfg(windows)]
-pub fn is_hidden_entry(_name: &str, metadata: &fs::Metadata) -> bool {
+pub fn is_hidden_entry(metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
     metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
 }
 
-#[cfg(not(windows))]
-pub fn is_hidden_entry(name: &str, _metadata: &fs::Metadata) -> bool {
-    name.starts_with('.')
+#[cfg(target_os = "macos")]
+pub fn is_hidden_entry(metadata: &fs::Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    const UF_HIDDEN: u32 = 0x8000;
+    metadata.st_flags() & UF_HIDDEN != 0
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn is_hidden_entry(_metadata: &fs::Metadata) -> bool {
+    // Linux/other Unix have no OS-level hidden file attribute; don't hide dotfiles like .github/.
+    false
 }
 
 fn has_invalid_segment_chars(seg: &str) -> bool {
@@ -406,13 +416,14 @@ mod tests {
 
         #[cfg(not(windows))]
         {
-            let hidden_off = read_directory(&dir, false).unwrap();
-            assert_eq!(hidden_off.len(), 1);
-            assert_eq!(hidden_off[0].name, "visible.txt");
-
-            let hidden_on = read_directory(&dir, true).unwrap();
-            let found = hidden_on.iter().find(|e| e.name == ".github_test").unwrap();
-            assert!(found.is_hidden);
+            // Dotfiles without an OS hidden flag stay visible on non-Windows too.
+            let entries = read_directory(&dir, false).unwrap();
+            assert_eq!(entries.len(), 2);
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.name == ".github_test" && !e.is_hidden)
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);

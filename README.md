@@ -76,7 +76,7 @@ peek --version          # show version
 | `a` (`Ctrl+Enter`)    | Action menu (bottom strip) | —                            | —                         | —                     |
 | `n` / `N`             | New file / new folder      | —                            | —                         | —                     |
 | `r` / `d`             | Rename / delete (confirm)  | —                            | —                         | —                     |
-| `.`                   | Toggle hidden files/dirs   | —                            | —                         | —                     |
+| `.`                   | Toggle OS-hidden (Win/macOS) | —                          | —                         | —                     |
 | `g`                   | Enter git status           | Cycle diffs / show file      | —                         | Exit to browse        |
 | `s`                   | —                          | —                            | —                         | Stage / unstage file or group |
 | `c`                   | —                          | —                            | —                         | Commit staged changes (`-m`) |
