@@ -92,6 +92,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                                         &state.current_path,
                                         state.case_sensitive,
                                         state.whole_word,
+                                        state.show_hidden,
                                     );
                                     state.populate_search_results(results);
                                 } else {
@@ -105,6 +106,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                                         &state.current_path,
                                         state.case_sensitive,
                                         state.whole_word,
+                                        state.show_hidden,
                                     );
                                     state.populate_search_results(results);
                                 } else {
@@ -552,6 +554,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                                         &state.current_path,
                                         state.case_sensitive,
                                         state.whole_word,
+                                        state.show_hidden,
                                     );
                                     state.populate_search_results(results);
                                 } else {
@@ -565,6 +568,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                                         &state.current_path,
                                         state.case_sensitive,
                                         state.whole_word,
+                                        state.show_hidden,
                                     );
                                     state.populate_search_results(results);
                                 } else {
@@ -748,6 +752,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                                 &state.current_path,
                                 state.case_sensitive,
                                 state.whole_word,
+                                state.show_hidden,
                             );
                             state.populate_search_results(results);
                         }
@@ -757,6 +762,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                                 &state.current_path,
                                 state.case_sensitive,
                                 state.whole_word,
+                                state.show_hidden,
                             );
                             state.populate_search_results(results);
                         }
@@ -849,6 +855,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                             &state.current_path,
                             state.case_sensitive,
                             state.whole_word,
+                            state.show_hidden,
                         );
                         state.populate_search_results(results);
                     }
@@ -858,6 +865,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                             &state.current_path,
                             state.case_sensitive,
                             state.whole_word,
+                            state.show_hidden,
                         );
                         state.populate_search_results(results);
                     }
@@ -880,6 +888,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                             &state.current_path,
                             state.case_sensitive,
                             state.whole_word,
+                            state.show_hidden,
                         );
                         state.populate_search_results(results);
                     }
@@ -889,6 +898,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                             &state.current_path,
                             state.case_sensitive,
                             state.whole_word,
+                            state.show_hidden,
                         );
                         state.populate_search_results(results);
                     }
@@ -1558,23 +1568,78 @@ fn get_untracked_diff(current_path: &Path, file_path: &Path) -> String {
     }
 }
 
+fn filter_hidden_results(
+    results: Vec<SearchResult>,
+    base_dir: &Path,
+    show_hidden: bool,
+) -> Vec<SearchResult> {
+    if show_hidden || !filesystem::SUPPORTS_OS_HIDDEN {
+        return results;
+    }
+    let mut cache: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
+    results
+        .into_iter()
+        .filter(|r| !is_path_or_ancestor_hidden(&r.path, base_dir, &mut cache))
+        .collect()
+}
+
+fn is_path_or_ancestor_hidden(
+    path: &Path,
+    base_dir: &Path,
+    cache: &mut std::collections::HashMap<PathBuf, bool>,
+) -> bool {
+    let mut cur = path;
+    loop {
+        if cur == base_dir {
+            return false;
+        }
+        let hidden = if let Some(&cached) = cache.get(cur) {
+            cached
+        } else {
+            let is_hidden = std::fs::symlink_metadata(cur)
+                .map(|m| filesystem::is_hidden_entry(&m))
+                .unwrap_or(false);
+            cache.insert(cur.to_path_buf(), is_hidden);
+            is_hidden
+        };
+        if hidden {
+            return true;
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => return false,
+        }
+    }
+}
+
 fn run_file_search(
     query: &str,
     dir: &Path,
     case_sensitive: bool,
     whole_word: bool,
+    show_hidden: bool,
 ) -> Vec<SearchResult> {
     for cmd in ["fd", "fdfind"] {
-        let mut args: Vec<String> = Vec::new();
+        let mut args: Vec<String> = vec![
+            "--hidden".to_string(),
+            "--exclude".to_string(),
+            ".git".to_string(),
+        ];
         if !case_sensitive {
             args.push("-i".to_string());
         }
         args.push("--".to_string());
         args.push(query.to_string());
-        if let Ok(output) = Command::new(cmd).args(&args).current_dir(dir).output() {
+        if let Ok(output) = Command::new(cmd)
+            .args(&args)
+            .current_dir(dir)
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
             if output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
-                let results = parse_file_output(&stdout, dir);
+                let results =
+                    filter_hidden_results(parse_file_output(&stdout, dir), dir, show_hidden);
                 if whole_word {
                     let lower_query = query.to_lowercase();
                     return results
@@ -1623,23 +1688,34 @@ fn run_content_search(
     dir: &Path,
     case_sensitive: bool,
     whole_word: bool,
+    show_hidden: bool,
 ) -> Vec<SearchResult> {
-    let mut args: Vec<String> = vec!["--no-heading".to_string(), "-n".to_string()];
+    let mut args: Vec<String> = vec![
+        "--no-heading".to_string(),
+        "-n".to_string(),
+        "--hidden".to_string(),
+        "--glob".to_string(),
+        "!.git".to_string(),
+    ];
     if case_sensitive {
         args.push("--case-sensitive".to_string());
     } else {
-        args.push("--smart-case".to_string());
+        args.push("--ignore-case".to_string());
     }
     if whole_word {
         args.push("--word-regexp".to_string());
     }
     args.push("--".to_string());
     args.push(query.to_string());
-    if let Ok(output) = Command::new("rg").args(&args).current_dir(dir).output()
+    if let Ok(output) = Command::new("rg")
+        .args(&args)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .output()
         && output.status.success()
     {
         let stdout = String::from_utf8_lossy(&output.stdout);
-        return parse_search_output(&stdout, dir);
+        return filter_hidden_results(parse_search_output(&stdout, dir), dir, show_hidden);
     }
     Vec::new()
 }
@@ -1996,7 +2072,9 @@ fn is_whole_word(text: &str, query: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_goto_target;
+    use super::{SearchResult, filter_hidden_results, parse_goto_target};
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn parse_goto_line_and_col() {
@@ -2012,5 +2090,66 @@ mod tests {
         assert_eq!(parse_goto_target(""), None);
         assert_eq!(parse_goto_target("1:2:3"), None);
         assert_eq!(parse_goto_target("abc"), None);
+    }
+
+    #[test]
+    fn filter_hidden_search_results_respects_os_flags() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("peek_search_hidden_test_{}", nanos));
+        let normal_dir = dir.join(".cargo_test");
+        std::fs::create_dir_all(&normal_dir).unwrap();
+        let dot_file = normal_dir.join("config.toml");
+        std::fs::write(&dot_file, "ok").unwrap();
+
+        let make_res = |path: PathBuf| SearchResult {
+            path,
+            line: 0,
+            content: String::new(),
+        };
+
+        #[cfg(windows)]
+        {
+            let hidden_file = dir.join("secret.txt");
+            std::fs::write(&hidden_file, "shh").unwrap();
+            let hidden_dir = dir.join("hidden_sub");
+            std::fs::create_dir_all(&hidden_dir).unwrap();
+            let nested = hidden_dir.join("inside.txt");
+            std::fs::write(&nested, "deep").unwrap();
+
+            for target in [&dir, &hidden_file, &hidden_dir] {
+                let status = std::process::Command::new("attrib")
+                    .args(["+h", target.to_str().unwrap()])
+                    .status()
+                    .expect("failed to run attrib");
+                assert!(status.success(), "attrib +h failed for {:?}", target);
+            }
+
+            let all = vec![
+                make_res(dot_file.clone()),
+                make_res(hidden_file.clone()),
+                make_res(nested.clone()),
+            ];
+
+            // Even with base_dir itself hidden, dot_file stays; hidden file & ancestor dir are skipped.
+            let filtered = filter_hidden_results(all.clone(), &dir, false);
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].path, dot_file);
+
+            // With show_hidden=true, everything is kept.
+            let unfiltered = filter_hidden_results(all, &dir, true);
+            assert_eq!(unfiltered.len(), 3);
+        }
+
+        #[cfg(not(windows))]
+        {
+            let filtered = filter_hidden_results(vec![make_res(dot_file.clone())], &dir, false);
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].path, dot_file);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

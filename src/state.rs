@@ -584,8 +584,16 @@ impl AppState {
     }
 
     fn check_fd() -> Option<String> {
-        if Command::new("fd").arg("--version").output().is_ok()
-            || Command::new("fdfind").arg("--version").output().is_ok()
+        if Command::new("fd")
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok()
+            || Command::new("fdfind")
+                .arg("--version")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .is_ok()
         {
             None
         } else {
@@ -594,7 +602,12 @@ impl AppState {
     }
 
     fn check_rg() -> Option<String> {
-        if Command::new("rg").arg("--version").output().is_ok() {
+        if Command::new("rg")
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok()
+        {
             None
         } else {
             Some("rg not found — install ripgrep for text search".to_string())
