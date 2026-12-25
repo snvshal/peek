@@ -2088,15 +2088,26 @@ fn render_edit(frame: &mut Frame, state: &mut AppState) {
         return;
     };
 
-    let shortcuts: Vec<(&str, &str)> = if state.goto_line_active {
+    let show_goto_bar = state.goto_line_active;
+    let show_search_bar = !show_goto_bar && state.search_mode == SearchMode::InFile;
+    let show_top_bar = show_goto_bar || show_search_bar;
+
+    let shortcuts: Vec<(&str, &str)> = if show_goto_bar {
         vec![("Enter", "Jump"), ("Esc", "Cancel")]
+    } else if show_search_bar {
+        vec![
+            ("↑↓/Enter", "Matches"),
+            ("Alt+c", "Case"),
+            ("Alt+w", "Word"),
+            ("Esc", "Cancel"),
+        ]
     } else if buf.confirm_exit {
         vec![("y", "Save & Exit"), ("n", "Discard"), ("c/Esc", "Cancel")]
     } else {
         vec![
             ("Ctrl+S", "Save"),
+            ("Ctrl+F", "Find"),
             ("Ctrl+Z", "Undo"),
-            ("Ctrl+Y", "Redo"),
             ("Ctrl+G", "Line"),
             ("Esc", "Exit"),
         ]
@@ -2144,6 +2155,8 @@ fn render_edit(frame: &mut Frame, state: &mut AppState) {
 
     let border_color = if buf.confirm_exit {
         theme::BRANCH
+    } else if show_top_bar {
+        theme::ACCENT_DIM
     } else {
         Color::Indexed(179)
     };
@@ -2161,8 +2174,7 @@ fn render_edit(frame: &mut Frame, state: &mut AppState) {
         return;
     }
 
-    let show_goto_bar = state.goto_line_active;
-    let inner = if show_goto_bar {
+    let inner = if show_top_bar {
         if raw_inner.height >= 8 {
             Rect {
                 x: raw_inner.x,
@@ -2178,11 +2190,11 @@ fn render_edit(frame: &mut Frame, state: &mut AppState) {
     };
 
     let show_status_bar = buf.confirm_exit || buf.status_message.is_some();
-    let has_goto_bar = show_goto_bar && inner.height >= 3;
-    let min_height_for_status = if has_goto_bar { 4 } else { 2 };
+    let has_top_bar = show_top_bar && inner.height >= 3;
+    let min_height_for_status = if has_top_bar { 4 } else { 2 };
     let has_status_bar = show_status_bar && inner.height >= min_height_for_status;
     let mut constraints = Vec::new();
-    if has_goto_bar {
+    if has_top_bar {
         constraints.push(Constraint::Length(1));
         constraints.push(Constraint::Length(1));
     }
@@ -2193,15 +2205,37 @@ fn render_edit(frame: &mut Frame, state: &mut AppState) {
     let chunks = Layout::vertical(constraints).split(inner);
     let mut cidx = 0;
 
-    if has_goto_bar {
-        render_goto_line_bar(
-            frame,
-            chunks[cidx],
-            &state.goto_line_query,
-            state.goto_line_cursor,
-            buf.line_count(),
-            true,
-        );
+    if has_top_bar {
+        if show_goto_bar {
+            render_goto_line_bar(
+                frame,
+                chunks[cidx],
+                &state.goto_line_query,
+                state.goto_line_cursor,
+                buf.line_count(),
+                true,
+            );
+        } else {
+            let total = state.search_matches.len();
+            let count_str = if state.search_query.is_empty() {
+                String::new()
+            } else if total > 0 {
+                format!("{}/{}", state.search_current_match + 1, total)
+            } else {
+                "0 matches".to_string()
+            };
+            render_search_input_bar(
+                frame,
+                chunks[cidx],
+                " Find: ",
+                &state.search_query,
+                state.search_cursor,
+                &count_str,
+                state.case_sensitive,
+                state.whole_word,
+                true,
+            );
+        }
         cidx += 1;
         render_divider(frame, chunks[cidx]);
         cidx += 1;
@@ -2228,6 +2262,17 @@ fn render_edit(frame: &mut Frame, state: &mut AppState) {
             .width
             .saturating_sub(if has_scrollbar { 1 } else { 0 }),
         height: editor_area.height,
+    };
+
+    let should_highlight =
+        state.search_mode == SearchMode::InFile && !state.search_query.is_empty();
+    let current_match = if should_highlight {
+        state
+            .search_matches
+            .get(state.search_current_match)
+            .copied()
+    } else {
+        None
     };
 
     let items: Vec<ListItem> = buf
@@ -2258,14 +2303,32 @@ fn render_edit(frame: &mut Frame, state: &mut AppState) {
                 theme::text_style()
             };
 
-            let visible_text = slice_by_display_width(line_text, buf.scroll_col, visible_cols);
-            let pad = visible_cols.saturating_sub(visible_text.width());
-
             let mut spans = vec![
                 Span::styled(num_str, num_style),
                 Span::styled("│ ", sep_style),
-                Span::styled(visible_text, text_style),
             ];
+            let shown_w = if should_highlight {
+                let current_match_pos =
+                    current_match.and_then(|(ml, mc)| if line_idx == ml { Some(mc) } else { None });
+                let hl_spans = highlight_text(
+                    line_text,
+                    &state.search_query,
+                    state.case_sensitive,
+                    state.whole_word,
+                    current_match_pos,
+                    text_style,
+                );
+                let sliced = slice_spans_by_display_width(hl_spans, buf.scroll_col, visible_cols);
+                let w: usize = sliced.iter().map(|s| s.content.width()).sum();
+                spans.extend(sliced);
+                w
+            } else {
+                let visible_text = slice_by_display_width(line_text, buf.scroll_col, visible_cols);
+                let w = visible_text.width();
+                spans.push(Span::styled(visible_text, text_style));
+                w
+            };
+            let pad = visible_cols.saturating_sub(shown_w);
             if is_active && pad > 0 {
                 spans.push(Span::styled(" ".repeat(pad), text_style));
             }
@@ -2309,7 +2372,7 @@ fn render_edit(frame: &mut Frame, state: &mut AppState) {
         frame.render_widget(Paragraph::new(line), bar_area);
     }
 
-    if !show_goto_bar && !buf.confirm_exit && visible_rows > 0 && visible_cols > 0 {
+    if !show_top_bar && !buf.confirm_exit && visible_rows > 0 && visible_cols > 0 {
         let cursor_rel_row = buf.cursor_line.saturating_sub(buf.scroll_row);
         let cursor_rel_col = buf.cursor_display_col().saturating_sub(buf.scroll_col);
         let cursor_x = editor_area

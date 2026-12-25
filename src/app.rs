@@ -1,7 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::execute;
 use crossterm::terminal::{
@@ -23,13 +23,24 @@ use crate::viewer;
 
 const FAST_SCROLL_STEP: usize = 10;
 const HORIZONTAL_PAN_STEP: usize = 4;
+const GIT_AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) -> io::Result<()> {
     let current_dir = dir.to_path_buf();
     let mut state = AppState::new(current_dir);
     state.refresh()?;
+    let mut last_git_refresh = Instant::now();
 
     loop {
+        if state.mode == Mode::GitStatus
+            && state.file_prompt == FilePrompt::None
+            && last_git_refresh.elapsed() >= GIT_AUTO_REFRESH_INTERVAL
+        {
+            // Keep any existing error message visible so users can read failed commit/stage errors.
+            let _ = state.refresh_git_preserving_selection();
+            last_git_refresh = Instant::now();
+        }
+
         terminal.draw(|frame| ui::render(frame, &mut state))?;
 
         let action = events::poll_action(
@@ -61,7 +72,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     backspace_at(&mut state.goto_line_query, &mut state.goto_line_cursor);
                     continue;
                 }
-                if state.mode == Mode::Edit {
+                if state.mode == Mode::Edit && state.search_mode == SearchMode::Off {
                     if let Some(buf) = state.edit_buffer.as_mut()
                         && !buf.confirm_exit
                     {
@@ -100,7 +111,13 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                                     state.populate_search_results(Vec::new());
                                 }
                             }
-                            SearchMode::InFile => state.update_infile_search(),
+                            SearchMode::InFile => {
+                                if state.mode == Mode::Edit {
+                                    state.update_editor_search();
+                                } else {
+                                    state.update_infile_search();
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -259,6 +276,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     && let Some(buf) = state.edit_buffer.as_ref()
                     && !buf.confirm_exit
                 {
+                    state.cancel_search();
                     state.goto_line_active = true;
                     state.goto_line_query.clear();
                     state.goto_line_cursor = 0;
@@ -295,7 +313,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 }
             }
             Action::Up => {
-                if state.mode == Mode::Edit {
+                if state.mode == Mode::Edit && state.search_mode == SearchMode::Off {
                     if let Some(buf) = state.edit_buffer.as_mut()
                         && !buf.confirm_exit
                     {
@@ -318,7 +336,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 }
             }
             Action::Down => {
-                if state.mode == Mode::Edit {
+                if state.mode == Mode::Edit && state.search_mode == SearchMode::Off {
                     if let Some(buf) = state.edit_buffer.as_mut()
                         && !buf.confirm_exit
                     {
@@ -553,7 +571,13 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                                     state.populate_search_results(Vec::new());
                                 }
                             }
-                            SearchMode::InFile => state.update_infile_search(),
+                            SearchMode::InFile => {
+                                if state.mode == Mode::Edit {
+                                    state.update_editor_search();
+                                } else {
+                                    state.update_infile_search();
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -619,7 +643,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     state.goto_line_cursor = 0;
                     continue;
                 }
-                if state.mode == Mode::Edit {
+                if state.mode == Mode::Edit && state.search_mode == SearchMode::Off {
                     if let Some(buf) = state.edit_buffer.as_mut()
                         && !buf.confirm_exit
                     {
@@ -651,7 +675,11 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                             state.view_pending_line = Some(target_line.saturating_sub(5));
                         }
                     }
-                    SearchMode::InFile => {}
+                    SearchMode::InFile => {
+                        if state.mode == Mode::Edit {
+                            state.next_infile_match();
+                        }
+                    }
                     SearchMode::Off => match state.mode {
                         Mode::Browse => handle_open(&mut state)?,
                         Mode::GitStatus => handle_git_open(&mut state)?,
@@ -683,7 +711,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     }
                     continue;
                 }
-                if state.mode == Mode::Edit {
+                if state.mode == Mode::Edit && state.search_mode == SearchMode::Off {
                     let mut should_exit = false;
                     if let Some(buf) = state.edit_buffer.as_mut() {
                         if buf.confirm_exit {
@@ -732,7 +760,13 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                             );
                             state.populate_search_results(results);
                         }
-                        SearchMode::InFile => state.update_infile_search(),
+                        SearchMode::InFile => {
+                            if state.mode == Mode::Edit {
+                                state.update_editor_search();
+                            } else {
+                                state.update_infile_search();
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -741,6 +775,12 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 Mode::Browse => state.enter_file_search(),
                 Mode::View if state.view_diff_state == ViewDiffState::Normal => {
                     state.enter_infile_search()
+                }
+                Mode::Edit if state.edit_buffer.as_ref().is_some_and(|b| !b.confirm_exit) => {
+                    state.goto_line_active = false;
+                    state.goto_line_query.clear();
+                    state.goto_line_cursor = 0;
+                    state.enter_infile_search();
                 }
                 _ => {}
             },
@@ -821,7 +861,13 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         );
                         state.populate_search_results(results);
                     }
-                    SearchMode::InFile => state.update_infile_search(),
+                    SearchMode::InFile => {
+                        if state.mode == Mode::Edit {
+                            state.update_editor_search();
+                        } else {
+                            state.update_infile_search();
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -846,7 +892,13 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         );
                         state.populate_search_results(results);
                     }
-                    SearchMode::InFile => state.update_infile_search(),
+                    SearchMode::InFile => {
+                        if state.mode == Mode::Edit {
+                            state.update_editor_search();
+                        } else {
+                            state.update_infile_search();
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -856,6 +908,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         match state.load_git_entries() {
                             Ok(()) => {
                                 state.mode = Mode::GitStatus;
+                                last_git_refresh = Instant::now();
                             }
                             Err(e) => {
                                 state.error_message = Some(e.to_string());
@@ -1009,6 +1062,16 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             Action::GitToggleStage => {
                 if state.mode == Mode::GitStatus {
                     handle_git_toggle_stage(&mut state);
+                    last_git_refresh = Instant::now();
+                }
+            }
+            Action::GitRefresh => {
+                if state.mode == Mode::GitStatus {
+                    match state.refresh_git_preserving_selection() {
+                        Ok(()) => state.error_message = None,
+                        Err(e) => state.error_message = Some(e.to_string()),
+                    }
+                    last_git_refresh = Instant::now();
                 }
             }
             Action::GitCommit => {
@@ -1042,8 +1105,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
 
 fn open_entry(state: &mut AppState, filepath: PathBuf) -> io::Result<()> {
     if filepath.is_dir() {
-        let name = filepath.file_name().unwrap().to_string_lossy().to_string();
-        state.enter_directory(&name);
+        state.enter_directory_path(filepath);
         return Ok(());
     }
     match viewer::load_file(&filepath) {
@@ -1178,26 +1240,20 @@ fn handle_git_open(state: &mut AppState) -> io::Result<()> {
     }
 
     let path = &entry.path;
-    let mut args = Vec::new();
-    match entry.category {
-        crate::state::GitCategory::Staged => {
-            args.extend(&["diff", "--cached", "--color=never", "--"]);
-            args.push(path.to_str().unwrap_or(""));
-        }
-        crate::state::GitCategory::Unstaged => {
-            args.extend(&["diff", "--color=never", "--"]);
-            args.push(path.to_str().unwrap_or(""));
-        }
+    let args: &[&str] = match entry.category {
+        crate::state::GitCategory::Staged => &["diff", "--cached", "--color=never", "--"],
+        crate::state::GitCategory::Unstaged => &["diff", "--color=never", "--"],
         crate::state::GitCategory::Untracked => {
-            args.extend(&["diff", "--no-index", "--color=never", "/dev/null"]);
-            args.push(path.to_str().unwrap_or(""));
+            &["diff", "--no-index", "--color=never", "/dev/null"]
         }
         _ => return Ok(()),
-    }
+    };
 
     let output = Command::new("git")
-        .args(&args)
+        .args(args)
+        .arg(path)
         .current_dir(&state.current_path)
+        .stdin(std::process::Stdio::null())
         .output();
 
     match output {
@@ -1377,27 +1433,12 @@ fn git_unstage_paths(dir: &Path, paths: &[PathBuf]) -> Result<(), String> {
     git_run_paths(dir, &["reset", "HEAD", "--"], paths)
 }
 
-fn reload_git_keeping_selection(state: &mut AppState, prev_idx: usize) {
-    match state.load_git_entries() {
-        Ok(()) => {
-            state.error_message = None;
-            if !state.git_entries.is_empty() {
-                state.git_selected = prev_idx.min(state.git_entries.len() - 1);
-            }
-        }
-        Err(e) => {
-            state.error_message = Some(e.to_string());
-        }
-    }
-}
-
 fn handle_git_toggle_stage(state: &mut AppState) {
     use crate::state::GitCategory;
 
     let Some(entry) = state.git_entries.get(state.git_selected).cloned() else {
         return;
     };
-    let prev_idx = state.git_selected;
 
     let res = if entry.is_header {
         let paths = match state.git_paths_for_section(&entry.display_path) {
@@ -1423,7 +1464,10 @@ fn handle_git_toggle_stage(state: &mut AppState) {
     };
 
     match res {
-        Ok(()) => reload_git_keeping_selection(state, prev_idx),
+        Ok(()) => match state.refresh_git_preserving_selection() {
+            Ok(()) => state.error_message = None,
+            Err(e) => state.error_message = Some(e.to_string()),
+        },
         Err(e) => state.error_message = Some(e),
     }
 }
@@ -1433,6 +1477,7 @@ fn get_file_git_status(current_path: &Path, file_path: &Path) -> (bool, bool, bo
         .args(["status", "--porcelain", "--"])
         .arg(file_path)
         .current_dir(current_path)
+        .stdin(std::process::Stdio::null())
         .output();
     if let Ok(out) = output {
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1451,12 +1496,11 @@ fn get_file_git_status(current_path: &Path, file_path: &Path) -> (bool, bool, bo
 }
 
 fn get_unstaged_diff(current_path: &Path, file_path: &Path) -> String {
-    let mut args = vec!["diff", "--color=never", "--"];
-    args.push(file_path.to_str().unwrap_or(""));
-
     let output = Command::new("git")
-        .args(&args)
+        .args(["diff", "--color=never", "--"])
+        .arg(file_path)
         .current_dir(current_path)
+        .stdin(std::process::Stdio::null())
         .output();
 
     match output {
@@ -1473,12 +1517,11 @@ fn get_unstaged_diff(current_path: &Path, file_path: &Path) -> String {
 }
 
 fn get_staged_diff(current_path: &Path, file_path: &Path) -> String {
-    let mut args = vec!["diff", "--cached", "--color=never", "--"];
-    args.push(file_path.to_str().unwrap_or(""));
-
     let output = Command::new("git")
-        .args(&args)
+        .args(["diff", "--cached", "--color=never", "--"])
+        .arg(file_path)
         .current_dir(current_path)
+        .stdin(std::process::Stdio::null())
         .output();
 
     match output {
@@ -1495,12 +1538,11 @@ fn get_staged_diff(current_path: &Path, file_path: &Path) -> String {
 }
 
 fn get_untracked_diff(current_path: &Path, file_path: &Path) -> String {
-    let mut args = vec!["diff", "--no-index", "--color=never", "/dev/null"];
-    args.push(file_path.to_str().unwrap_or(""));
-
     let output = Command::new("git")
-        .args(&args)
+        .args(["diff", "--no-index", "--color=never", "/dev/null"])
+        .arg(file_path)
         .current_dir(current_path)
+        .stdin(std::process::Stdio::null())
         .output();
 
     match output {
@@ -1798,6 +1840,7 @@ fn handle_builtin_edit(state: &mut AppState) {
     match TextBuffer::from_file(&filepath) {
         Ok(mut buf) => {
             buf.jump_to_line(start_line);
+            state.cancel_search();
             state.edit_return_mode = state.mode;
             state.edit_buffer = Some(buf);
             state.error_message = None;
@@ -1810,8 +1853,10 @@ fn handle_builtin_edit(state: &mut AppState) {
 }
 
 fn exit_edit_mode(state: &mut AppState) {
+    state.cancel_search();
     state.goto_line_active = false;
     state.goto_line_query.clear();
+    state.goto_line_cursor = 0;
     let return_mode = state.edit_return_mode;
     let edited_path = state.edit_buffer.take().map(|b| b.path);
     state.mode = return_mode;

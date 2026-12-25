@@ -52,11 +52,12 @@ fn main() -> io::Result<()> {
             println!("  s                 Stage or unstage file/group (Git mode)");
             println!("  c                 Commit staged changes (Git mode)");
             println!("  h                 View recent commit log (Git mode)");
+            println!("  r                 Refresh Git status (auto-refreshes every 2s)");
             println!("  Ctrl+G / :        Go to line ([line][:col] in Edit)");
             println!("  w                 Toggle wrap / unwrap in Viewer");
             println!("  q                 Quit (Browse mode)");
             println!("  f                 File name search");
-            println!("  /                 Text content search");
+            println!("  / / Ctrl+F        Text content search (Ctrl+F in Edit)");
             println!("  Alt+c             Toggle case sensitivity");
             println!("  Alt+w             Toggle whole word");
             return Ok(());

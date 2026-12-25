@@ -87,13 +87,13 @@ peek --version          # show version
 | `Ctrl+Z` / `Ctrl+Y`   | —                          | —                            | Undo / Redo               | —                     |
 | `q`                   | Quit                       | — (`Esc` exits)              | (types `q`; `Ctrl+Q` exits w/ prompt) | — (`Esc` exits) |
 | `f`                   | File name search (live)    | —                            | —                         | —                     |
-| `/`                   | Text content search (live) | In-file search (live)        | —                         | —                     |
+| `/` (`Ctrl+F` Edit)   | Text content search (live) | In-file search (live)        | In-editor search (live)   | —                     |
 | `Alt+c`               | Toggle case sensitivity    | Toggle case sensitivity      | —                         | —                     |
 | `Alt+w`               | Toggle whole word          | Toggle whole word            | —                         | —                     |
 
 ## Editing
 
-- **`e` — Built-in Quick Edit**: Opens text files (up to 1 MB) right inside `peek` with line numbers, active-line highlight, horizontal scrolling, auto-indent, `Tab` (4 spaces), smart `Home`, `Ctrl+←`/`→` word jumps, coalesced undo/redo (`Ctrl+Z`/`Ctrl+Y`), `Ctrl+G` go-to-line, and `LF`/`CRLF` preservation. Exits with an unsaved-changes prompt (`y` Save, `n` Discard, `c`/`Esc` Cancel).
+- **`e` — Built-in Quick Edit**: Opens text files (up to 1 MB) right inside `peek` with line numbers, active-line highlight, horizontal scrolling, auto-indent, `Tab` (4 spaces), smart `Home`, `Ctrl+←`/`→` word jumps, coalesced undo/redo (`Ctrl+Z`/`Ctrl+Y`), `Ctrl+F` live search (with `Aa`/`Ww`), `Ctrl+G` go-to-line, and `LF`/`CRLF` preservation. Exits with an unsaved-changes prompt (`y` Save, `n` Discard, `c`/`Esc` Cancel).
 - **`E` — External Editor**: Resolves `$EDITOR` → `$VISUAL` → `edit` → `nano` → `nvim` → `vim` → `vi` (supports quoted paths and arguments like `"C:\Program Files\...\Code.exe" --wait`). Binary, non-UTF-8, or > 1 MB files are refused by `e` with a notice prompting you to press `E`.
 
 ## Search
@@ -126,6 +126,7 @@ Press `g` in browse mode to open git status. Files are grouped as
   (also works on section headers — even when collapsed).
 - `c` to commit staged changes with a single-line message (`git commit -m`).
 - `h` to view the last 100 commits in the read-only Viewer (`/` search, `w` wrap, `Esc` back).
+- Refreshes automatically every 2 seconds (preserving selection and collapsed sections); press `r` to refresh immediately.
 - `g` in viewer mode cycles between the current file, its staged diff,
   unstaged diff, and untracked diff.
 - `e` is disabled in git status and combined diff views.

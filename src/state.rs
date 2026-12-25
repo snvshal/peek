@@ -221,6 +221,7 @@ impl AppState {
         let output = Command::new("git")
             .args(["rev-parse", "--show-toplevel"])
             .current_dir(path)
+            .stdin(std::process::Stdio::null())
             .output();
         if let Ok(out) = output {
             out.status.success()
@@ -297,11 +298,6 @@ impl AppState {
                 self.selected_index = pos;
             }
         }
-    }
-
-    pub fn enter_directory(&mut self, name: &str) {
-        let new_path = self.current_path.join(name);
-        self.enter_directory_path(new_path);
     }
 
     pub fn enter_directory_path(&mut self, new_path: PathBuf) {
@@ -620,27 +616,57 @@ impl AppState {
             self.search_query.to_lowercase().chars().collect()
         };
         let query_len = query_chars.len();
+        let mut matches = Vec::new();
         for (line_idx, line) in self.view_content.lines().enumerate() {
-            let haystack: Vec<char> = if self.case_sensitive {
-                line.chars().collect()
-            } else {
-                line.to_lowercase().chars().collect()
-            };
-            let mut start = 0;
-            while start + query_len <= haystack.len() {
-                if haystack[start..start + query_len] == query_chars[..] {
-                    if !self.whole_word || is_word_boundary(&haystack, start, query_len) {
-                        self.search_matches.push((line_idx, start));
-                    }
-                    start += 1;
-                } else {
-                    start += 1;
-                }
-            }
+            collect_line_matches(
+                &mut matches,
+                line_idx,
+                line,
+                &query_chars,
+                query_len,
+                self.case_sensitive,
+                self.whole_word,
+            );
         }
+        self.search_matches = matches;
         if !self.search_matches.is_empty() {
             self.search_current_match = 0;
             self.view_pending_line = Some(self.search_matches[0].0);
+        }
+    }
+
+    pub fn update_editor_search(&mut self) {
+        self.search_matches.clear();
+        self.search_current_match = 0;
+        if self.search_query.is_empty() {
+            return;
+        }
+        let query_chars: Vec<char> = if self.case_sensitive {
+            self.search_query.chars().collect()
+        } else {
+            self.search_query.to_lowercase().chars().collect()
+        };
+        let query_len = query_chars.len();
+        let mut matches = Vec::new();
+        if let Some(buf) = self.edit_buffer.as_ref() {
+            for (line_idx, line) in buf.lines.iter().enumerate() {
+                collect_line_matches(
+                    &mut matches,
+                    line_idx,
+                    line,
+                    &query_chars,
+                    query_len,
+                    self.case_sensitive,
+                    self.whole_word,
+                );
+            }
+        }
+        self.search_matches = matches;
+        if let Some(&(line_idx, col_idx)) = self.search_matches.first()
+            && let Some(buf) = self.edit_buffer.as_mut()
+        {
+            self.search_current_match = 0;
+            buf.jump_to_line_col(line_idx, col_idx);
         }
     }
 
@@ -649,7 +675,14 @@ impl AppState {
             return;
         }
         self.search_current_match = (self.search_current_match + 1) % self.search_matches.len();
-        self.view_pending_line = Some(self.search_matches[self.search_current_match].0);
+        if self.mode == Mode::Edit {
+            let (line_idx, col_idx) = self.search_matches[self.search_current_match];
+            if let Some(buf) = self.edit_buffer.as_mut() {
+                buf.jump_to_line_col(line_idx, col_idx);
+            }
+        } else {
+            self.view_pending_line = Some(self.search_matches[self.search_current_match].0);
+        }
     }
 
     pub fn prev_infile_match(&mut self) {
@@ -661,7 +694,14 @@ impl AppState {
         } else {
             self.search_current_match - 1
         };
-        self.view_pending_line = Some(self.search_matches[self.search_current_match].0);
+        if self.mode == Mode::Edit {
+            let (line_idx, col_idx) = self.search_matches[self.search_current_match];
+            if let Some(buf) = self.edit_buffer.as_mut() {
+                buf.jump_to_line_col(line_idx, col_idx);
+            }
+        } else {
+            self.view_pending_line = Some(self.search_matches[self.search_current_match].0);
+        }
     }
 
     pub fn search_up(&mut self) {
@@ -706,6 +746,7 @@ impl AppState {
         let output = Command::new("git")
             .args(["rev-parse", "--show-toplevel"])
             .current_dir(&self.current_path)
+            .stdin(std::process::Stdio::null())
             .output()
             .ok()?;
         if output.status.success() {
@@ -720,6 +761,7 @@ impl AppState {
         let output = Command::new("git")
             .args(["branch", "--show-current"])
             .current_dir(&self.current_path)
+            .stdin(std::process::Stdio::null())
             .output()
             .ok()?;
         if output.status.success() {
@@ -732,6 +774,7 @@ impl AppState {
         let output = Command::new("git")
             .args(["rev-parse", "--abbrev-ref", "HEAD"])
             .current_dir(&self.current_path)
+            .stdin(std::process::Stdio::null())
             .output()
             .ok()?;
         if output.status.success() {
@@ -750,7 +793,7 @@ impl AppState {
 
         let output = Command::new("git")
             .args(["status", "--porcelain"])
-            .current_dir(&self.current_path)
+            .current_dir(&repo_root)
             .stdin(std::process::Stdio::null())
             .output()?;
 
@@ -842,6 +885,38 @@ impl AppState {
             _ => Vec::new(),
         };
         Ok(items.into_iter().map(|e| e.path).collect())
+    }
+
+    pub fn refresh_git_preserving_selection(&mut self) -> io::Result<()> {
+        let prev_idx = self.git_selected;
+        let prev_scroll = self.git_scroll;
+        let prev_key = self.git_entries.get(self.git_selected).map(|e| {
+            (
+                e.is_header,
+                e.display_path.clone(),
+                e.category,
+                e.path.clone(),
+            )
+        });
+
+        self.load_git_entries()?;
+        self.git_branch = self.get_git_branch();
+
+        if !self.git_entries.is_empty() {
+            let restored = prev_key.and_then(|(is_header, display_path, category, path)| {
+                self.git_entries.iter().position(|e| {
+                    if is_header {
+                        e.is_header && e.display_path == display_path
+                    } else {
+                        !e.is_header && e.category == category && e.path == path
+                    }
+                })
+            });
+            self.git_selected =
+                restored.unwrap_or_else(|| prev_idx.min(self.git_entries.len() - 1));
+            self.git_scroll = prev_scroll.min(self.git_entries.len().saturating_sub(1));
+        }
+        Ok(())
     }
 
     pub fn load_git_entries(&mut self) -> io::Result<()> {
@@ -1070,6 +1145,31 @@ pub fn delete_at(s: &mut String, cursor: &mut usize) -> bool {
     let end = char_to_byte(s, clamped + 1);
     s.replace_range(start..end, "");
     true
+}
+
+fn collect_line_matches(
+    out: &mut Vec<(usize, usize)>,
+    line_idx: usize,
+    line: &str,
+    query_chars: &[char],
+    query_len: usize,
+    case_sensitive: bool,
+    whole_word: bool,
+) {
+    let haystack: Vec<char> = if case_sensitive {
+        line.chars().collect()
+    } else {
+        line.to_lowercase().chars().collect()
+    };
+    let mut start = 0;
+    while start + query_len <= haystack.len() {
+        if haystack[start..start + query_len] == query_chars[..]
+            && (!whole_word || is_word_boundary(&haystack, start, query_len))
+        {
+            out.push((line_idx, start));
+        }
+        start += 1;
+    }
 }
 
 fn is_word_boundary(chars: &[char], pos: usize, len: usize) -> bool {
