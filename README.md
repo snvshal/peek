@@ -76,6 +76,9 @@ peek --version          # show version
 | `r` / `d`             | Rename / delete (confirm)  | —                            | —                         | —                     |
 | `.`                   | Toggle hidden files/dirs   | —                            | —                         | —                     |
 | `g`                   | Enter git status           | Cycle diffs / show file      | —                         | Exit to browse        |
+| `s` / `Space`         | —                          | —                            | —                         | Stage / unstage file or group |
+| `c`                   | —                          | —                            | —                         | Commit staged changes (`-m`) |
+| `h`                   | —                          | —                            | —                         | View recent commit log       |
 | `Ctrl+G` (`:` in View) | —                         | Go to line number            | Go to `[line][:col]`      | —                     |
 | `w` (`←`/`→` `h`/`l`) | —                         | Toggle wrap / pan horizontally | —                       | —                     |
 | `Ctrl+S`              | —                          | —                            | Save file                 | —                     |
@@ -116,6 +119,10 @@ Press `g` in browse mode to open git status. Files are grouped as
 - `Enter` on a file to view its diff (staged, unstaged, or untracked).
 - `Enter` on a header (e.g. **Staged Changes**) to view a combined diff
   of all files in that category.
+- `s` / `Space` to stage an unstaged/untracked file or unstage a staged file
+  (also works on section headers to stage/unstage that whole group).
+- `c` to commit staged changes with a single-line message (`git commit -m`).
+- `h` to view the last 100 commits in the read-only Viewer (`/` search, `w` wrap, `Esc` back).
 - `g` in viewer mode cycles between the current file, its staged diff,
   unstaged diff, and untracked diff.
 - `e` is disabled in git status and combined diff views.

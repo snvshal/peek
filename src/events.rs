@@ -42,6 +42,9 @@ pub enum Action {
     ToggleWrap,
     ToggleHidden,
     GitMode,
+    GitToggleStage,
+    GitCommit,
+    GitLog,
     ExitMode,
     None,
 }
@@ -233,6 +236,7 @@ pub fn poll_action(
                 }
                 Mode::GitStatus => {
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    let alt = key.modifiers.contains(KeyModifiers::ALT);
                     match key.code {
                         KeyCode::Up if ctrl => Ok(Action::FastUp),
                         KeyCode::Down if ctrl => Ok(Action::FastDown),
@@ -241,6 +245,11 @@ pub fn poll_action(
                         KeyCode::Up | KeyCode::Char('k') => Ok(Action::Up),
                         KeyCode::Down | KeyCode::Char('j') => Ok(Action::Down),
                         KeyCode::Enter | KeyCode::Char('l') => Ok(Action::Open),
+                        KeyCode::Char('s') | KeyCode::Char(' ') if !ctrl && !alt => {
+                            Ok(Action::GitToggleStage)
+                        }
+                        KeyCode::Char('c') if !ctrl && !alt => Ok(Action::GitCommit),
+                        KeyCode::Char('h') if !ctrl && !alt => Ok(Action::GitLog),
                         KeyCode::Char('g') | KeyCode::Esc => Ok(Action::ExitMode),
                         _ => Ok(Action::None),
                     }

@@ -1126,7 +1126,13 @@ fn render_view(frame: &mut Frame, state: &mut AppState) {
         right_spans.push(Span::raw(" "));
     }
 
-    if state.view_diff_state != ViewDiffState::Normal
+    let is_log_view = state.view_file_status.as_deref() == Some("Log");
+    if is_log_view {
+        let text = " LOG ";
+        right_width += text.width() + 1;
+        right_spans.push(Span::styled(text, theme::mode_badge_style(theme::ACCENT)));
+        right_spans.push(Span::raw(" "));
+    } else if state.view_diff_state != ViewDiffState::Normal
         && let Some(status) = &state.view_file_status
     {
         let color = match status.as_str() {
@@ -1166,6 +1172,9 @@ fn render_view(frame: &mut Frame, state: &mut AppState) {
         "BINARY".to_string()
     } else if line_count == 0 {
         "Empty".to_string()
+    } else if is_log_view {
+        let noun = if line_count == 1 { "commit" } else { "commits" };
+        format!("{} {} · {}%", line_count, noun, pct)
     } else {
         format!("{} lines · {}%", line_count, pct)
     };
@@ -1440,6 +1449,164 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
         return;
     }
 
+    // Git log view: no fake line-number gutter, theme-colored columns (hash, date, author, message)
+    if state.view_file_status.as_deref() == Some("Log") {
+        let content_width = (area.width as usize).saturating_sub(3); // "  " left pad + optional scrollbar
+        let should_highlight =
+            state.search_mode == SearchMode::InFile && !state.search_query.is_empty();
+        let current_match = if should_highlight {
+            state
+                .search_matches
+                .get(state.search_current_match)
+                .copied()
+        } else {
+            None
+        };
+
+        let pending_target = state.view_pending_line.take();
+        let mut resolved_scroll: Option<usize> = None;
+        let mut visual_rows: Vec<(usize, Vec<Span<'static>>)> = Vec::new();
+        let mut max_line_w = 0usize;
+
+        // Compute dynamic aligned author column width (clamped 8..=20) so messages line up cleanly.
+        let author_col_w = state
+            .view_content
+            .lines()
+            .filter_map(|line| line.split('\t').nth(2))
+            .map(|a| a.width())
+            .max()
+            .unwrap_or(8)
+            .clamp(8, 20);
+
+        for (logical_idx, line) in state.view_content.lines().enumerate() {
+            if let Some(target) = pending_target
+                && resolved_scroll.is_none()
+                && logical_idx >= target
+            {
+                resolved_scroll = Some(visual_rows.len());
+            }
+
+            let mut parts = line.splitn(4, '\t');
+            let base_spans: Vec<Span<'static>> =
+                match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                    (Some(hash), Some(date), Some(author), Some(subject)) => {
+                        let author_trunc = theme::truncate_right(author, author_col_w);
+                        let author_pad = author_col_w.saturating_sub(author_trunc.width());
+                        let author_col = format!("{}{}", author_trunc, " ".repeat(author_pad));
+                        if should_highlight {
+                            let joined = format!("{}  {}  {}  {}", hash, date, author_col, subject);
+                            let is_match_line =
+                                current_match.is_some_and(|(ml, _)| ml == logical_idx);
+                            let base_style = if is_match_line {
+                                Style::new().fg(theme::SELECT_FG)
+                            } else {
+                                theme::text_style()
+                            };
+                            highlight_text_owned(
+                                &joined,
+                                &state.search_query,
+                                state.case_sensitive,
+                                state.whole_word,
+                                None,
+                                base_style,
+                            )
+                        } else {
+                            vec![
+                                Span::styled(
+                                    hash.to_string(),
+                                    Style::new().fg(theme::BRANCH).add_modifier(Modifier::BOLD),
+                                ),
+                                Span::raw("  "),
+                                Span::styled(date.to_string(), theme::muted_style()),
+                                Span::raw("  "),
+                                Span::styled(author_col, Style::new().fg(theme::SYMLINK)),
+                                Span::raw("  "),
+                                Span::styled(subject.to_string(), theme::text_style()),
+                            ]
+                        }
+                    }
+                    _ => vec![Span::styled(line.to_string(), theme::muted_style())],
+                };
+
+            let row_width: usize = base_spans.iter().map(|s| s.content.width()).sum();
+            if state.view_wrap {
+                if content_width == 0 || row_width <= content_width {
+                    visual_rows.push((logical_idx, base_spans));
+                } else {
+                    let mut start = 0usize;
+                    while start < row_width {
+                        let sliced =
+                            slice_spans_by_display_width(base_spans.clone(), start, content_width);
+                        visual_rows.push((logical_idx, sliced));
+                        start += content_width;
+                    }
+                }
+            } else {
+                max_line_w = max_line_w.max(row_width);
+                visual_rows.push((logical_idx, base_spans));
+            }
+        }
+
+        if state.view_wrap {
+            state.view_hscroll = 0;
+            state.view_max_hscroll = 0;
+        } else {
+            let max_h = max_line_w.saturating_sub(content_width);
+            state.view_max_hscroll = max_h;
+            state.view_hscroll = state.view_hscroll.min(max_h);
+        }
+        let hscroll = state.view_hscroll;
+        let wrap_on = state.view_wrap;
+
+        let total_visual = visual_rows.len();
+        let max_scroll = total_visual.saturating_sub(visible_height);
+        state.view_max_scroll = max_scroll;
+        if let Some(target_row) = resolved_scroll {
+            state.view_scroll = target_row;
+        } else if pending_target.is_some() {
+            state.view_scroll = max_scroll;
+        }
+        let clamped_scroll = state.view_scroll.min(max_scroll);
+        state.view_scroll = clamped_scroll;
+        state.view_top_logical_line = visual_rows
+            .get(clamped_scroll)
+            .map(|(li, _)| *li)
+            .unwrap_or(0);
+
+        let has_scrollbar = total_visual > visible_height;
+        let list_area = Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width.saturating_sub(if has_scrollbar { 1 } else { 0 }),
+            height: area.height,
+        };
+
+        let items: Vec<ListItem> = visual_rows
+            .into_iter()
+            .skip(clamped_scroll)
+            .take(visible_height)
+            .map(|(_, row_spans)| {
+                let mut spans = vec![Span::raw("  ")];
+                if wrap_on {
+                    spans.extend(row_spans);
+                } else {
+                    spans.extend(slice_spans_by_display_width(
+                        row_spans,
+                        hscroll,
+                        content_width,
+                    ));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+
+        frame.render_widget(List::new(items), list_area);
+        if has_scrollbar {
+            render_scrollbar(frame, area, total_visual, clamped_scroll);
+        }
+        return;
+    }
+
     // Normal file viewer with line numbers & match highlighting
     let line_width = state.view_line_count.to_string().len().max(2);
     // Gutter layout: " " + num(line_width) + " │ "  => line_width + 4
@@ -1628,17 +1795,17 @@ fn view_shortcuts(state: &AppState) -> Vec<(&'static str, &'static str)> {
     }
     shortcuts.push(("w", if state.view_wrap { "Unwrap" } else { "Wrap" }));
     shortcuts.push(("Ctrl+G", "Line"));
-    let is_all_diff = state
+    let is_readonly = state
         .view_file_status
-        .as_ref()
-        .is_some_and(|s| s.ends_with("(All)"));
+        .as_deref()
+        .is_some_and(|s| s.ends_with("(All)") || s == "Log");
 
-    if !is_all_diff {
+    if !is_readonly {
         shortcuts.push(("e", "Edit"));
         shortcuts.push(("E", "Ext"));
     }
 
-    if state.is_git_repo && !is_all_diff {
+    if state.is_git_repo && !is_readonly {
         let g_label = if state.view_from_git {
             if state.view_diff_state != ViewDiffState::Normal {
                 "File"
@@ -2143,7 +2310,19 @@ fn render_edit(frame: &mut Frame, state: &mut AppState) {
 
 fn render_git_status(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
-    let shortcuts = vec![("↑↓", "Move"), ("Enter", "Diff"), ("g/Esc", "Back")];
+    let is_commit_prompt = matches!(state.file_prompt, FilePrompt::GitCommit { .. });
+    let shortcuts: Vec<(&str, &str)> = if is_commit_prompt {
+        vec![("Enter", "Commit"), ("Esc", "Cancel")]
+    } else {
+        vec![
+            ("↑↓", "Move"),
+            ("Enter", "Diff"),
+            ("s/Space", "Stage"),
+            ("c", "Commit"),
+            ("h", "Log"),
+            ("g/Esc", "Back"),
+        ]
+    };
 
     let total_files = state.git_entries.iter().filter(|e| !e.is_header).count();
     let count_label = if total_files == 1 {
@@ -2181,143 +2360,215 @@ fn render_git_status(frame: &mut Frame, state: &mut AppState) {
         Line::from(right_spans),
         &shortcuts,
         area.width,
-        theme::BORDER,
+        if is_commit_prompt {
+            theme::ACCENT_DIM
+        } else {
+            theme::BORDER
+        },
     );
-    let inner = apply_vertical_padding(block.inner(area));
+    let raw_inner = block.inner(area);
     frame.render_widget(block, area);
+
+    let inner = if is_commit_prompt {
+        if raw_inner.height >= 8 {
+            Rect {
+                x: raw_inner.x,
+                y: raw_inner.y,
+                width: raw_inner.width,
+                height: raw_inner.height - 1,
+            }
+        } else {
+            raw_inner
+        }
+    } else {
+        apply_vertical_padding(raw_inner)
+    };
 
     if inner.height == 0 || inner.width == 0 {
         return;
     }
+
+    let has_top_bar = is_commit_prompt && inner.height >= 3;
+    let min_height_for_bottom = if has_top_bar { 4 } else { 2 };
+    let show_error_bar = state.error_message.is_some() && inner.height >= min_height_for_bottom;
+    let mut constraints = Vec::new();
+    if has_top_bar {
+        constraints.push(Constraint::Length(1));
+        constraints.push(Constraint::Length(1));
+    }
+    constraints.push(Constraint::Fill(1));
+    if show_error_bar {
+        constraints.push(Constraint::Length(1));
+    }
+    let chunks = Layout::vertical(constraints).split(inner);
+    let mut cidx = 0;
+
+    if has_top_bar {
+        if let FilePrompt::GitCommit { input, cursor } = &state.file_prompt {
+            render_file_input_bar(
+                frame,
+                chunks[cidx],
+                " Commit msg: ",
+                input.as_str(),
+                *cursor,
+                "",
+            );
+        }
+        cidx += 1;
+        render_divider(frame, chunks[cidx]);
+        cidx += 1;
+    }
+
+    let body_area = chunks[cidx];
+    cidx += 1;
 
     if state.git_entries.is_empty() {
         let msg = Line::from(vec![
             Span::raw("  "),
             Span::styled("✓ Working tree clean", Style::new().fg(theme::STAGED)),
         ]);
-        frame.render_widget(Paragraph::new(msg), inner);
-        return;
+        frame.render_widget(Paragraph::new(msg), body_area);
+    } else {
+        let visible_height = body_area.height as usize;
+        state.git_ensure_visible(visible_height);
+        let has_scrollbar = state.git_entries.len() > visible_height;
+        let content_width =
+            (body_area.width as usize).saturating_sub(if has_scrollbar { 1 } else { 0 });
+        let list_area = Rect {
+            x: body_area.x,
+            y: body_area.y,
+            width: content_width as u16,
+            height: body_area.height,
+        };
+
+        let items: Vec<ListItem> = state
+            .git_entries
+            .iter()
+            .enumerate()
+            .skip(state.git_scroll)
+            .take(visible_height)
+            .map(|(i, entry)| {
+                let is_selected = i == state.git_selected;
+                let bar = if is_selected { theme::SELECT_BAR } else { " " };
+                let bar_style = if is_selected {
+                    theme::select_bar_style()
+                } else {
+                    Style::new()
+                };
+                let row_bg = if is_selected {
+                    Style::new().bg(theme::SELECT_BG)
+                } else {
+                    Style::new()
+                };
+
+                if entry.is_header {
+                    let header_color = match entry.display_path.as_str() {
+                        "Staged Changes" => theme::STAGED,
+                        "Unstaged Changes" => theme::UNSTAGED,
+                        "Untracked Files" => theme::UNTRACKED,
+                        _ => theme::ACCENT,
+                    };
+                    let label = format!("▾ {}", entry.display_path);
+                    let count_text = format!(" ({})", entry.count);
+                    let used = 2 + label.width() + count_text.width();
+                    let gap = content_width.saturating_sub(used);
+
+                    let title_style = if is_selected {
+                        Style::new()
+                            .bg(theme::SELECT_BG)
+                            .fg(header_color)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(header_color).add_modifier(Modifier::BOLD)
+                    };
+                    let count_style = if is_selected {
+                        theme::select_muted_style()
+                    } else {
+                        theme::muted_style()
+                    };
+
+                    ListItem::new(Line::from(vec![
+                        Span::styled(bar, bar_style),
+                        Span::styled(" ", row_bg),
+                        Span::styled(label, title_style),
+                        Span::styled(count_text, count_style),
+                        Span::styled(" ".repeat(gap), row_bg),
+                    ]))
+                } else {
+                    let status_color = match entry.category {
+                        GitCategory::Staged => theme::STAGED,
+                        GitCategory::Unstaged => theme::UNSTAGED,
+                        GitCategory::Untracked => theme::UNTRACKED,
+                        _ => theme::TEXT,
+                    };
+                    let status_badge = format!(" {} ", entry.status);
+                    let normalized = entry.display_path.replace('\\', "/");
+                    let prefix_fixed = 4 + status_badge.width() + 2;
+                    let path_budget = content_width.saturating_sub(prefix_fixed + 1);
+                    let truncated = theme::truncate_left(&normalized, path_budget);
+                    let (dir_part, file_part) = split_dir_and_name(&truncated);
+
+                    let status_style = if is_selected {
+                        Style::new()
+                            .bg(theme::SELECT_BG)
+                            .fg(status_color)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(status_color).add_modifier(Modifier::BOLD)
+                    };
+                    let dir_style = if is_selected {
+                        theme::select_muted_style()
+                    } else {
+                        theme::muted_style()
+                    };
+                    let file_style = if is_selected {
+                        theme::select_style()
+                    } else {
+                        theme::text_style()
+                    };
+
+                    let used = prefix_fixed + dir_part.width() + file_part.width();
+                    let gap = content_width.saturating_sub(used);
+
+                    let mut spans = vec![
+                        Span::styled(bar, bar_style),
+                        Span::styled("   ", row_bg),
+                        Span::styled(status_badge, status_style),
+                        Span::styled("  ", row_bg),
+                    ];
+                    if !dir_part.is_empty() {
+                        spans.push(Span::styled(dir_part.to_string(), dir_style));
+                    }
+                    spans.push(Span::styled(file_part.to_string(), file_style));
+                    spans.push(Span::styled(" ".repeat(gap), row_bg));
+
+                    ListItem::new(Line::from(spans))
+                }
+            })
+            .collect();
+
+        frame.render_widget(List::new(items), list_area);
+        if has_scrollbar {
+            render_scrollbar(frame, body_area, state.git_entries.len(), state.git_scroll);
+        }
     }
 
-    let visible_height = inner.height as usize;
-    state.git_ensure_visible(visible_height);
-    let has_scrollbar = state.git_entries.len() > visible_height;
-    let content_width = (inner.width as usize).saturating_sub(if has_scrollbar { 1 } else { 0 });
-    let list_area = Rect {
-        x: inner.x,
-        y: inner.y,
-        width: content_width as u16,
-        height: inner.height,
-    };
-
-    let items: Vec<ListItem> = state
-        .git_entries
-        .iter()
-        .enumerate()
-        .skip(state.git_scroll)
-        .take(visible_height)
-        .map(|(i, entry)| {
-            let is_selected = i == state.git_selected;
-            let bar = if is_selected { theme::SELECT_BAR } else { " " };
-            let bar_style = if is_selected {
-                theme::select_bar_style()
-            } else {
-                Style::new()
-            };
-            let row_bg = if is_selected {
-                Style::new().bg(theme::SELECT_BG)
-            } else {
-                Style::new()
-            };
-
-            if entry.is_header {
-                let header_color = match entry.display_path.as_str() {
-                    "Staged Changes" => theme::STAGED,
-                    "Unstaged Changes" => theme::UNSTAGED,
-                    "Untracked Files" => theme::UNTRACKED,
-                    _ => theme::ACCENT,
-                };
-                let label = format!("▾ {}", entry.display_path);
-                let count_text = format!(" ({})", entry.count);
-                let used = 2 + label.width() + count_text.width();
-                let gap = content_width.saturating_sub(used);
-
-                let title_style = if is_selected {
+    if show_error_bar && cidx < chunks.len() {
+        let bar_area = chunks[cidx];
+        if let Some(err) = &state.error_message {
+            let text = format!(" ! {}", err);
+            let pad = (bar_area.width as usize).saturating_sub(text.width());
+            let line = Line::from(vec![
+                Span::styled(
+                    text,
                     Style::new()
-                        .bg(theme::SELECT_BG)
-                        .fg(header_color)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::new().fg(header_color).add_modifier(Modifier::BOLD)
-                };
-                let count_style = if is_selected {
-                    theme::select_muted_style()
-                } else {
-                    theme::muted_style()
-                };
-
-                ListItem::new(Line::from(vec![
-                    Span::styled(bar, bar_style),
-                    Span::styled(" ", row_bg),
-                    Span::styled(label, title_style),
-                    Span::styled(count_text, count_style),
-                    Span::styled(" ".repeat(gap), row_bg),
-                ]))
-            } else {
-                let status_color = match entry.category {
-                    GitCategory::Staged => theme::STAGED,
-                    GitCategory::Unstaged => theme::UNSTAGED,
-                    GitCategory::Untracked => theme::UNTRACKED,
-                    _ => theme::TEXT,
-                };
-                let status_badge = format!(" {} ", entry.status);
-                let normalized = entry.display_path.replace('\\', "/");
-                let prefix_fixed = 4 + status_badge.width() + 2;
-                let path_budget = content_width.saturating_sub(prefix_fixed + 1);
-                let truncated = theme::truncate_left(&normalized, path_budget);
-                let (dir_part, file_part) = split_dir_and_name(&truncated);
-
-                let status_style = if is_selected {
-                    Style::new()
-                        .bg(theme::SELECT_BG)
-                        .fg(status_color)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::new().fg(status_color).add_modifier(Modifier::BOLD)
-                };
-                let dir_style = if is_selected {
-                    theme::select_muted_style()
-                } else {
-                    theme::muted_style()
-                };
-                let file_style = if is_selected {
-                    theme::select_style()
-                } else {
-                    theme::text_style()
-                };
-
-                let used = prefix_fixed + dir_part.width() + file_part.width();
-                let gap = content_width.saturating_sub(used);
-
-                let mut spans = vec![
-                    Span::styled(bar, bar_style),
-                    Span::styled("   ", row_bg),
-                    Span::styled(status_badge, status_style),
-                    Span::styled("  ", row_bg),
-                ];
-                if !dir_part.is_empty() {
-                    spans.push(Span::styled(dir_part.to_string(), dir_style));
-                }
-                spans.push(Span::styled(file_part.to_string(), file_style));
-                spans.push(Span::styled(" ".repeat(gap), row_bg));
-
-                ListItem::new(Line::from(spans))
-            }
-        })
-        .collect();
-
-    frame.render_widget(List::new(items), list_area);
-    if has_scrollbar {
-        render_scrollbar(frame, inner, state.git_entries.len(), state.git_scroll);
+                        .bg(Color::Indexed(236))
+                        .fg(theme::ERROR)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" ".repeat(pad), Style::new().bg(Color::Indexed(236))),
+            ]);
+            frame.render_widget(Paragraph::new(line), bar_area);
+        }
     }
 }

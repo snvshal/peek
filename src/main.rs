@@ -47,6 +47,9 @@ fn main() -> io::Result<()> {
             println!("  r / d             Rename / delete (with confirm)");
             println!("  .                 Toggle OS-hidden files/folders");
             println!("  g                 Git status / cycle diffs");
+            println!("  s / Space         Stage or unstage file/group (Git mode)");
+            println!("  c                 Commit staged changes (Git mode)");
+            println!("  h                 View recent commit log (Git mode)");
             println!("  Ctrl+G / :        Go to line ([line][:col] in Edit)");
             println!("  w                 Toggle wrap / unwrap in Viewer");
             println!("  q                 Quit (Browse mode)");

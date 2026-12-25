@@ -51,6 +51,10 @@ pub enum FilePrompt {
         input: String,
         cursor: usize,
     },
+    GitCommit {
+        input: String,
+        cursor: usize,
+    },
     ConfirmDelete {
         name: String,
         is_dir: bool,
@@ -218,9 +222,10 @@ impl AppState {
             FilePrompt::None => PromptMode::None,
             FilePrompt::ActionMenu => PromptMode::Actions,
             FilePrompt::ConfirmDelete { .. } => PromptMode::Confirm,
-            FilePrompt::NewFile { .. } | FilePrompt::NewDir { .. } | FilePrompt::Rename { .. } => {
-                PromptMode::Text
-            }
+            FilePrompt::NewFile { .. }
+            | FilePrompt::NewDir { .. }
+            | FilePrompt::Rename { .. }
+            | FilePrompt::GitCommit { .. } => PromptMode::Text,
         }
     }
 

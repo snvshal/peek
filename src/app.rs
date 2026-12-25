@@ -49,7 +49,8 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     match &mut state.file_prompt {
                         FilePrompt::NewFile { input, cursor }
                         | FilePrompt::NewDir { input, cursor }
-                        | FilePrompt::Rename { input, cursor, .. } => {
+                        | FilePrompt::Rename { input, cursor, .. }
+                        | FilePrompt::GitCommit { input, cursor } => {
                             backspace_at(input, cursor);
                         }
                         _ => {}
@@ -142,6 +143,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         state.view_diff_state = ViewDiffState::Normal;
                     }
                 } else if state.mode == Mode::GitStatus {
+                    state.error_message = None;
                     state.mode = Mode::Browse;
                 }
             }
@@ -303,7 +305,8 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     match &mut state.file_prompt {
                         FilePrompt::NewFile { cursor, .. }
                         | FilePrompt::NewDir { cursor, .. }
-                        | FilePrompt::Rename { cursor, .. } => {
+                        | FilePrompt::Rename { cursor, .. }
+                        | FilePrompt::GitCommit { cursor, .. } => {
                             *cursor = cursor.saturating_sub(1);
                         }
                         _ => {}
@@ -327,7 +330,8 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     match &mut state.file_prompt {
                         FilePrompt::NewFile { input, cursor }
                         | FilePrompt::NewDir { input, cursor }
-                        | FilePrompt::Rename { input, cursor, .. } => {
+                        | FilePrompt::Rename { input, cursor, .. }
+                        | FilePrompt::GitCommit { input, cursor } => {
                             let len = input.chars().count();
                             *cursor = (*cursor + 1).min(len);
                         }
@@ -364,7 +368,8 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     match &mut state.file_prompt {
                         FilePrompt::NewFile { cursor, .. }
                         | FilePrompt::NewDir { cursor, .. }
-                        | FilePrompt::Rename { cursor, .. } => {
+                        | FilePrompt::Rename { cursor, .. }
+                        | FilePrompt::GitCommit { cursor, .. } => {
                             *cursor = 0;
                         }
                         _ => {}
@@ -385,7 +390,8 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     match &mut state.file_prompt {
                         FilePrompt::NewFile { input, cursor }
                         | FilePrompt::NewDir { input, cursor }
-                        | FilePrompt::Rename { input, cursor, .. } => {
+                        | FilePrompt::Rename { input, cursor, .. }
+                        | FilePrompt::GitCommit { input, cursor } => {
                             *cursor = input.chars().count();
                         }
                         _ => {}
@@ -446,7 +452,8 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     match &mut state.file_prompt {
                         FilePrompt::NewFile { input, cursor }
                         | FilePrompt::NewDir { input, cursor }
-                        | FilePrompt::Rename { input, cursor, .. } => {
+                        | FilePrompt::Rename { input, cursor, .. }
+                        | FilePrompt::GitCommit { input, cursor } => {
                             delete_at(input, cursor);
                         }
                         _ => {}
@@ -593,7 +600,8 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     match &mut state.file_prompt {
                         FilePrompt::NewFile { input, cursor }
                         | FilePrompt::NewDir { input, cursor }
-                        | FilePrompt::Rename { input, cursor, .. } => {
+                        | FilePrompt::Rename { input, cursor, .. }
+                        | FilePrompt::GitCommit { input, cursor } => {
                             insert_char_at(input, cursor, c);
                         }
                         _ => {}
@@ -690,13 +698,9 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     state.file_prompt = FilePrompt::None;
                 }
                 if state.search_mode == SearchMode::Off {
-                    let is_all_diff = state
-                        .view_file_status
-                        .as_ref()
-                        .is_some_and(|s| s.ends_with("(All)"));
                     if state.mode == Mode::GitStatus
                         || state.mode == Mode::Edit
-                        || (state.mode == Mode::View && is_all_diff)
+                        || (state.mode == Mode::View && is_readonly_git_view(&state))
                     {
                         // Disabled here
                     } else {
@@ -712,13 +716,9 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     state.file_prompt = FilePrompt::None;
                 }
                 if state.search_mode == SearchMode::Off {
-                    let is_all_diff = state
-                        .view_file_status
-                        .as_ref()
-                        .is_some_and(|s| s.ends_with("(All)"));
                     if state.mode == Mode::GitStatus
                         || state.mode == Mode::Edit
-                        || (state.mode == Mode::View && is_all_diff)
+                        || (state.mode == Mode::View && is_readonly_git_view(&state))
                     {
                         // Disable editing in Git Mode list or combined diff views
                     } else {
@@ -798,11 +798,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                             }
                         }
                     } else if state.mode == Mode::View {
-                        let is_all_diff = state
-                            .view_file_status
-                            .as_ref()
-                            .is_some_and(|s| s.ends_with("(All)"));
-                        if is_all_diff {
+                        if is_readonly_git_view(&state) {
                             continue;
                         }
                         let (has_staged, has_unstaged, is_untracked) =
@@ -944,6 +940,33 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                             }
                         }
                     }
+                }
+            }
+            Action::GitToggleStage => {
+                if state.mode == Mode::GitStatus {
+                    handle_git_toggle_stage(&mut state);
+                }
+            }
+            Action::GitCommit => {
+                if state.mode == Mode::GitStatus {
+                    let has_staged = state
+                        .git_entries
+                        .iter()
+                        .any(|e| !e.is_header && e.category == crate::state::GitCategory::Staged);
+                    if has_staged {
+                        state.error_message = None;
+                        state.file_prompt = FilePrompt::GitCommit {
+                            input: String::new(),
+                            cursor: 0,
+                        };
+                    } else {
+                        state.error_message = Some("No staged changes to commit".to_string());
+                    }
+                }
+            }
+            Action::GitLog => {
+                if state.mode == Mode::GitStatus {
+                    handle_git_log(&mut state);
                 }
             }
             Action::None => {}
@@ -1152,6 +1175,212 @@ fn handle_git_open(state: &mut AppState) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn git_commit_message(dir: &Path, message: &str) -> Result<(), String> {
+    match Command::new("git")
+        .args(["commit", "-m", message])
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !stderr.is_empty() {
+                Err(stderr)
+            } else if !stdout.is_empty() {
+                Err(stdout)
+            } else {
+                Err("git commit failed".to_string())
+            }
+        }
+        Err(e) => Err(format!("Failed to run git commit: {}", e)),
+    }
+}
+
+fn is_readonly_git_view(state: &AppState) -> bool {
+    state
+        .view_file_status
+        .as_deref()
+        .is_some_and(|s| s.ends_with("(All)") || s == "Log")
+}
+
+fn handle_git_log(state: &mut AppState) {
+    let output = Command::new("git")
+        .args([
+            "log",
+            "-n",
+            "100",
+            "--date=short",
+            "--pretty=format:%h%x09%ad%x09%an%x09%s",
+        ])
+        .current_dir(&state.current_path)
+        .stdin(std::process::Stdio::null())
+        .output();
+
+    match output {
+        Ok(out) if out.status.success() => {
+            let log = String::from_utf8_lossy(&out.stdout).to_string();
+            let content = if log.trim().is_empty() {
+                "No commits yet".to_string()
+            } else {
+                log
+            };
+            state.enter_view(
+                PathBuf::from("git log"),
+                content,
+                ViewDiffState::Normal,
+                true,
+                Some("Log".to_string()),
+            );
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if stderr.contains("does not have any commits") {
+                state.enter_view(
+                    PathBuf::from("git log"),
+                    "No commits yet".to_string(),
+                    ViewDiffState::Normal,
+                    true,
+                    Some("Log".to_string()),
+                );
+            } else {
+                state.error_message = Some(if stderr.is_empty() {
+                    "git log failed".to_string()
+                } else {
+                    stderr
+                });
+            }
+        }
+        Err(e) => {
+            state.error_message = Some(format!("Failed to run git log: {}", e));
+        }
+    }
+}
+
+fn git_has_head(dir: &Path) -> bool {
+    Command::new("git")
+        .args(["rev-parse", "--verify", "HEAD"])
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn git_run_paths(dir: &Path, args: &[&str], paths: &[PathBuf]) -> Result<(), String> {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null());
+    for p in paths {
+        cmd.arg(p);
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if err.is_empty() {
+                Err(format!("git {} failed", args.join(" ")))
+            } else {
+                Err(err)
+            }
+        }
+        Err(e) => Err(format!("Failed to run git: {}", e)),
+    }
+}
+
+fn git_stage_paths(dir: &Path, paths: &[PathBuf]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    git_run_paths(dir, &["add", "--"], paths)
+}
+
+fn git_unstage_paths(dir: &Path, paths: &[PathBuf]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    if !git_has_head(dir) {
+        return git_run_paths(dir, &["rm", "--cached", "-r", "--"], paths);
+    }
+    // Prefer `git restore --staged`; fall back to `git reset HEAD` for older git versions.
+    if git_run_paths(dir, &["restore", "--staged", "--"], paths).is_ok() {
+        return Ok(());
+    }
+    git_run_paths(dir, &["reset", "HEAD", "--"], paths)
+}
+
+fn reload_git_keeping_selection(state: &mut AppState, prev_idx: usize) {
+    match state.load_git_entries() {
+        Ok(()) => {
+            state.error_message = None;
+            if !state.git_entries.is_empty() {
+                state.git_selected = prev_idx.min(state.git_entries.len() - 1);
+            }
+        }
+        Err(e) => {
+            state.error_message = Some(e.to_string());
+        }
+    }
+}
+
+fn handle_git_toggle_stage(state: &mut AppState) {
+    use crate::state::GitCategory;
+
+    let Some(entry) = state.git_entries.get(state.git_selected).cloned() else {
+        return;
+    };
+    let prev_idx = state.git_selected;
+
+    let res = if entry.is_header {
+        match entry.display_path.as_str() {
+            "Staged Changes" => {
+                let paths: Vec<PathBuf> = state
+                    .git_entries
+                    .iter()
+                    .filter(|e| !e.is_header && e.category == GitCategory::Staged)
+                    .map(|e| e.path.clone())
+                    .collect();
+                git_unstage_paths(&state.current_path, &paths)
+            }
+            "Unstaged Changes" => {
+                let paths: Vec<PathBuf> = state
+                    .git_entries
+                    .iter()
+                    .filter(|e| !e.is_header && e.category == GitCategory::Unstaged)
+                    .map(|e| e.path.clone())
+                    .collect();
+                git_stage_paths(&state.current_path, &paths)
+            }
+            "Untracked Files" => {
+                let paths: Vec<PathBuf> = state
+                    .git_entries
+                    .iter()
+                    .filter(|e| !e.is_header && e.category == GitCategory::Untracked)
+                    .map(|e| e.path.clone())
+                    .collect();
+                git_stage_paths(&state.current_path, &paths)
+            }
+            _ => Ok(()),
+        }
+    } else {
+        match entry.category {
+            GitCategory::Staged => git_unstage_paths(&state.current_path, &[entry.path]),
+            GitCategory::Unstaged | GitCategory::Untracked => {
+                git_stage_paths(&state.current_path, &[entry.path])
+            }
+            GitCategory::Header => Ok(()),
+        }
+    };
+
+    match res {
+        Ok(()) => reload_git_keeping_selection(state, prev_idx),
+        Err(e) => state.error_message = Some(e),
+    }
 }
 
 fn get_file_git_status(current_path: &Path, file_path: &Path) -> (bool, bool, bool) {
@@ -1401,6 +1630,27 @@ fn apply_file_prompt(state: &mut AppState) {
     let prompt = std::mem::replace(&mut state.file_prompt, FilePrompt::None);
     let result = match prompt {
         FilePrompt::None | FilePrompt::ActionMenu => return,
+        FilePrompt::GitCommit { input, cursor } => {
+            let msg = input.trim();
+            if msg.is_empty() {
+                state.error_message = Some("Commit message cannot be empty".to_string());
+                state.file_prompt = FilePrompt::GitCommit { input, cursor };
+                return;
+            }
+            match git_commit_message(&state.current_path, msg) {
+                Ok(()) => {
+                    state.error_message = None;
+                    if let Err(e) = state.load_git_entries() {
+                        state.error_message = Some(e.to_string());
+                    }
+                }
+                Err(e) => {
+                    state.error_message = Some(e);
+                    state.file_prompt = FilePrompt::GitCommit { input, cursor };
+                }
+            }
+            return;
+        }
         FilePrompt::NewFile { input, .. } => {
             filesystem::create_file_or_dir(&state.current_path, &input, false).map(Some)
         }
