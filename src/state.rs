@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 use std::process::Command;
@@ -39,14 +40,17 @@ pub enum FilePrompt {
     None,
     ActionMenu,
     NewFile {
+        base_dir: PathBuf,
         input: String,
         cursor: usize,
     },
     NewDir {
+        base_dir: PathBuf,
         input: String,
         cursor: usize,
     },
     Rename {
+        parent_dir: PathBuf,
         original: String,
         input: String,
         cursor: usize,
@@ -56,6 +60,7 @@ pub enum FilePrompt {
         cursor: usize,
     },
     ConfirmDelete {
+        parent_dir: PathBuf,
         name: String,
         is_dir: bool,
     },
@@ -64,6 +69,9 @@ pub enum FilePrompt {
 #[derive(Debug, Clone)]
 pub struct FileEntry {
     pub name: String,
+    pub path: PathBuf,
+    pub depth: usize,
+    pub is_expanded: bool,
     pub is_dir: bool,
     pub is_symlink: bool,
     pub is_executable: bool,
@@ -146,6 +154,8 @@ pub struct AppState {
     pub goto_line_cursor: usize,
     pub file_prompt: FilePrompt,
     pub show_hidden: bool,
+    pub expanded_dirs: HashSet<PathBuf>,
+    pub collapsed_git_sections: HashSet<String>,
 }
 
 impl AppState {
@@ -202,6 +212,8 @@ impl AppState {
             goto_line_cursor: 0,
             file_prompt: FilePrompt::None,
             show_hidden: false,
+            expanded_dirs: HashSet::new(),
+            collapsed_git_sections: HashSet::new(),
         }
     }
 
@@ -270,11 +282,13 @@ impl AppState {
             let prev_name = prev_dir
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string());
+            let prev_expanded = std::mem::take(&mut self.expanded_dirs);
             self.current_path = parent.to_path_buf();
             self.selected_index = 0;
             self.scroll_offset = 0;
             if let Err(e) = self.refresh() {
                 self.current_path = prev_dir;
+                self.expanded_dirs = prev_expanded;
                 let _ = self.refresh();
                 self.error_message = Some(format!("Cannot access parent: {}", e));
             } else if let Some(name) = prev_name
@@ -287,16 +301,84 @@ impl AppState {
 
     pub fn enter_directory(&mut self, name: &str) {
         let new_path = self.current_path.join(name);
+        self.enter_directory_path(new_path);
+    }
+
+    pub fn enter_directory_path(&mut self, new_path: PathBuf) {
         if new_path.is_dir() {
             let prev = self.current_path.clone();
+            let prev_expanded = std::mem::take(&mut self.expanded_dirs);
             self.current_path = new_path;
             self.selected_index = 0;
             self.scroll_offset = 0;
             if let Err(e) = self.refresh() {
                 self.current_path = prev;
+                self.expanded_dirs = prev_expanded;
                 let _ = self.refresh();
                 self.error_message = Some(format!("Cannot enter directory: {}", e));
             }
+        }
+    }
+
+    pub fn toggle_expand_selected(&mut self) {
+        let Some(entry) = self.selected_entry() else {
+            return;
+        };
+        if !entry.is_dir || entry.is_symlink {
+            return;
+        }
+        let target = entry.path.clone();
+        if !self.expanded_dirs.remove(&target) {
+            self.expanded_dirs.insert(target.clone());
+        }
+        if let Err(e) = self.refresh() {
+            self.error_message = Some(format!("Cannot read directory: {}", e));
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.path == target) {
+            self.selected_index = pos;
+        }
+    }
+
+    pub fn toggle_space_selected(&mut self) {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        if entry.is_dir && !entry.is_symlink {
+            self.toggle_expand_selected();
+        } else if entry.depth > 0
+            && let Some(parent) = entry.path.parent()
+        {
+            let parent_path = parent.to_path_buf();
+            self.expanded_dirs.remove(&parent_path);
+            if let Err(e) = self.refresh() {
+                self.error_message = Some(format!("Cannot read directory: {}", e));
+                return;
+            }
+            if let Some(pos) = self.entries.iter().position(|e| e.path == parent_path) {
+                self.selected_index = pos;
+            }
+        }
+    }
+
+    pub fn collapse_or_parent(&mut self) {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        if entry.is_dir && entry.is_expanded {
+            self.expanded_dirs.remove(&entry.path);
+            if let Err(e) = self.refresh() {
+                self.error_message = Some(format!("Cannot read directory: {}", e));
+                return;
+            }
+            if let Some(pos) = self.entries.iter().position(|e| e.path == entry.path) {
+                self.selected_index = pos;
+            }
+        } else if entry.depth > 0
+            && let Some(parent) = entry.path.parent()
+            && let Some(pos) = self.entries.iter().position(|e| e.path == parent)
+        {
+            self.selected_index = pos;
         }
     }
 
@@ -312,7 +394,11 @@ impl AppState {
     }
 
     pub fn refresh(&mut self) -> Result<(), std::io::Error> {
-        self.entries = crate::filesystem::read_directory(&self.current_path, self.show_hidden)?;
+        self.entries = crate::filesystem::read_directory_tree(
+            &self.current_path,
+            self.show_hidden,
+            &self.expanded_dirs,
+        )?;
         if self.selected_index >= self.entries.len() {
             self.selected_index = self.entries.len().saturating_sub(1);
         }
@@ -327,14 +413,14 @@ impl AppState {
     }
 
     pub fn toggle_hidden(&mut self) {
-        let prev_name = self.selected_entry().map(|e| e.name.clone());
+        let prev_path = self.selected_entry().map(|e| e.path.clone());
         self.show_hidden = !self.show_hidden;
         if let Err(e) = self.refresh() {
             self.error_message = Some(format!("Cannot read directory: {}", e));
             return;
         }
-        if let Some(name) = prev_name
-            && let Some(pos) = self.entries.iter().position(|e| e.name == name)
+        if let Some(path) = prev_path
+            && let Some(pos) = self.entries.iter().position(|e| e.path == path)
         {
             self.selected_index = pos;
         } else if self.selected_index >= self.entries.len() {
@@ -657,7 +743,7 @@ impl AppState {
         None
     }
 
-    pub fn load_git_entries(&mut self) -> io::Result<()> {
+    fn read_git_status_groups(&self) -> io::Result<(Vec<GitEntry>, Vec<GitEntry>, Vec<GitEntry>)> {
         let repo_root = self
             .get_repo_root()
             .ok_or_else(|| io::Error::other("Not a git repository"))?;
@@ -665,6 +751,7 @@ impl AppState {
         let output = Command::new("git")
             .args(["status", "--porcelain"])
             .current_dir(&self.current_path)
+            .stdin(std::process::Stdio::null())
             .output()?;
 
         if !output.status.success() {
@@ -743,6 +830,23 @@ impl AppState {
             }
         }
 
+        Ok((staged, unstaged, untracked))
+    }
+
+    pub fn git_paths_for_section(&self, section: &str) -> io::Result<Vec<PathBuf>> {
+        let (staged, unstaged, untracked) = self.read_git_status_groups()?;
+        let items = match section {
+            "Staged Changes" => staged,
+            "Unstaged Changes" => unstaged,
+            "Untracked Files" => untracked,
+            _ => Vec::new(),
+        };
+        Ok(items.into_iter().map(|e| e.path).collect())
+    }
+
+    pub fn load_git_entries(&mut self) -> io::Result<()> {
+        let (staged, unstaged, untracked) = self.read_git_status_groups()?;
+
         let mut entries = Vec::new();
 
         if !staged.is_empty() {
@@ -755,7 +859,9 @@ impl AppState {
                 category: GitCategory::Header,
                 count,
             });
-            entries.extend(staged);
+            if !self.collapsed_git_sections.contains("Staged Changes") {
+                entries.extend(staged);
+            }
         }
 
         if !unstaged.is_empty() {
@@ -768,7 +874,9 @@ impl AppState {
                 category: GitCategory::Header,
                 count,
             });
-            entries.extend(unstaged);
+            if !self.collapsed_git_sections.contains("Unstaged Changes") {
+                entries.extend(unstaged);
+            }
         }
 
         if !untracked.is_empty() {
@@ -781,7 +889,9 @@ impl AppState {
                 category: GitCategory::Header,
                 count,
             });
-            entries.extend(untracked);
+            if !self.collapsed_git_sections.contains("Untracked Files") {
+                entries.extend(untracked);
+            }
         }
 
         self.git_entries = entries;
@@ -797,6 +907,94 @@ impl AppState {
         }
 
         Ok(())
+    }
+
+    fn git_section_for_entry(entry: &GitEntry) -> &'static str {
+        if entry.is_header {
+            match entry.display_path.as_str() {
+                "Staged Changes" => "Staged Changes",
+                "Unstaged Changes" => "Unstaged Changes",
+                "Untracked Files" => "Untracked Files",
+                _ => "",
+            }
+        } else {
+            match entry.category {
+                GitCategory::Staged => "Staged Changes",
+                GitCategory::Unstaged => "Unstaged Changes",
+                GitCategory::Untracked => "Untracked Files",
+                GitCategory::Header => "",
+            }
+        }
+    }
+
+    pub fn git_toggle_expand_selected(&mut self) {
+        let Some(entry) = self.git_entries.get(self.git_selected).cloned() else {
+            return;
+        };
+        if !entry.is_header {
+            return;
+        }
+        let section = entry.display_path;
+        if !self.collapsed_git_sections.remove(&section) {
+            self.collapsed_git_sections.insert(section.clone());
+        }
+        if let Err(e) = self.load_git_entries() {
+            self.error_message = Some(e.to_string());
+            return;
+        }
+        if let Some(pos) = self
+            .git_entries
+            .iter()
+            .position(|e| e.is_header && e.display_path == section)
+        {
+            self.git_selected = pos;
+        }
+    }
+
+    pub fn git_toggle_space_selected(&mut self) {
+        let Some(entry) = self.git_entries.get(self.git_selected).cloned() else {
+            return;
+        };
+        if entry.is_header {
+            self.git_toggle_expand_selected();
+            return;
+        }
+        let section = Self::git_section_for_entry(&entry);
+        if section.is_empty() {
+            return;
+        }
+        self.collapsed_git_sections.insert(section.to_string());
+        if let Err(e) = self.load_git_entries() {
+            self.error_message = Some(e.to_string());
+            return;
+        }
+        if let Some(pos) = self
+            .git_entries
+            .iter()
+            .position(|e| e.is_header && e.display_path == section)
+        {
+            self.git_selected = pos;
+        }
+    }
+
+    pub fn git_collapse_or_header(&mut self) {
+        let Some(entry) = self.git_entries.get(self.git_selected).cloned() else {
+            return;
+        };
+        if entry.is_header {
+            if !self.collapsed_git_sections.contains(&entry.display_path) {
+                self.git_toggle_expand_selected();
+            }
+            return;
+        }
+        let section = Self::git_section_for_entry(&entry);
+        if let Some(pos) = self
+            .git_entries
+            .iter()
+            .position(|e| e.is_header && e.display_path == section)
+        {
+            self.git_selected = pos;
+        }
     }
 
     pub fn git_up(&mut self) {

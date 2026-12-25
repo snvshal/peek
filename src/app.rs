@@ -47,8 +47,8 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             Action::Back => {
                 if !matches!(state.file_prompt, FilePrompt::None) {
                     match &mut state.file_prompt {
-                        FilePrompt::NewFile { input, cursor }
-                        | FilePrompt::NewDir { input, cursor }
+                        FilePrompt::NewFile { input, cursor, .. }
+                        | FilePrompt::NewDir { input, cursor, .. }
                         | FilePrompt::Rename { input, cursor, .. }
                         | FilePrompt::GitCommit { input, cursor } => {
                             backspace_at(input, cursor);
@@ -159,8 +159,22 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             }
             Action::NewFile => {
                 if state.mode == Mode::Browse && state.search_mode == SearchMode::Off {
+                    let base_dir = state
+                        .selected_entry()
+                        .map(|e| {
+                            if e.is_dir && e.is_expanded {
+                                e.path.clone()
+                            } else {
+                                e.path
+                                    .parent()
+                                    .map(|p| p.to_path_buf())
+                                    .unwrap_or_else(|| state.current_path.clone())
+                            }
+                        })
+                        .unwrap_or_else(|| state.current_path.clone());
                     state.error_message = None;
                     state.file_prompt = FilePrompt::NewFile {
+                        base_dir,
                         input: String::new(),
                         cursor: 0,
                     };
@@ -168,8 +182,22 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             }
             Action::NewDir => {
                 if state.mode == Mode::Browse && state.search_mode == SearchMode::Off {
+                    let base_dir = state
+                        .selected_entry()
+                        .map(|e| {
+                            if e.is_dir && e.is_expanded {
+                                e.path.clone()
+                            } else {
+                                e.path
+                                    .parent()
+                                    .map(|p| p.to_path_buf())
+                                    .unwrap_or_else(|| state.current_path.clone())
+                            }
+                        })
+                        .unwrap_or_else(|| state.current_path.clone());
                     state.error_message = None;
                     state.file_prompt = FilePrompt::NewDir {
+                        base_dir,
                         input: String::new(),
                         cursor: 0,
                     };
@@ -184,8 +212,14 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         state.error_message = Some("Cannot rename .git".to_string());
                     } else {
                         state.error_message = None;
+                        let parent_dir = entry
+                            .path
+                            .parent()
+                            .map(|p| p.to_path_buf())
+                            .unwrap_or_else(|| state.current_path.clone());
                         let cursor = entry.name.chars().count();
                         state.file_prompt = FilePrompt::Rename {
+                            parent_dir,
                             original: entry.name.clone(),
                             input: entry.name,
                             cursor,
@@ -202,7 +236,13 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         state.error_message = Some("Cannot delete .git".to_string());
                     } else {
                         state.error_message = None;
+                        let parent_dir = entry
+                            .path
+                            .parent()
+                            .map(|p| p.to_path_buf())
+                            .unwrap_or_else(|| state.current_path.clone());
                         state.file_prompt = FilePrompt::ConfirmDelete {
+                            parent_dir,
                             name: entry.name,
                             is_dir: entry.is_dir && !entry.is_symlink,
                         };
@@ -328,8 +368,8 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             Action::Right => {
                 if !matches!(state.file_prompt, FilePrompt::None) {
                     match &mut state.file_prompt {
-                        FilePrompt::NewFile { input, cursor }
-                        | FilePrompt::NewDir { input, cursor }
+                        FilePrompt::NewFile { input, cursor, .. }
+                        | FilePrompt::NewDir { input, cursor, .. }
                         | FilePrompt::Rename { input, cursor, .. }
                         | FilePrompt::GitCommit { input, cursor } => {
                             let len = input.chars().count();
@@ -363,6 +403,30 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     state.toggle_hidden();
                 }
             }
+            Action::ToggleExpand => {
+                if state.mode == Mode::Browse && state.search_mode == SearchMode::Off {
+                    state.toggle_expand_selected();
+                } else if state.mode == Mode::GitStatus {
+                    state.git_toggle_expand_selected();
+                }
+            }
+            Action::ToggleSpace => {
+                if state.file_prompt == FilePrompt::ActionMenu {
+                    state.file_prompt = FilePrompt::None;
+                }
+                if state.mode == Mode::Browse && state.search_mode == SearchMode::Off {
+                    state.toggle_space_selected();
+                } else if state.mode == Mode::GitStatus {
+                    state.git_toggle_space_selected();
+                }
+            }
+            Action::CollapseOrParent => {
+                if state.mode == Mode::Browse && state.search_mode == SearchMode::Off {
+                    state.collapse_or_parent();
+                } else if state.mode == Mode::GitStatus {
+                    state.git_collapse_or_header();
+                }
+            }
             Action::Home => {
                 if !matches!(state.file_prompt, FilePrompt::None) {
                     match &mut state.file_prompt {
@@ -388,8 +452,8 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             Action::End => {
                 if !matches!(state.file_prompt, FilePrompt::None) {
                     match &mut state.file_prompt {
-                        FilePrompt::NewFile { input, cursor }
-                        | FilePrompt::NewDir { input, cursor }
+                        FilePrompt::NewFile { input, cursor, .. }
+                        | FilePrompt::NewDir { input, cursor, .. }
                         | FilePrompt::Rename { input, cursor, .. }
                         | FilePrompt::GitCommit { input, cursor } => {
                             *cursor = input.chars().count();
@@ -450,8 +514,8 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             Action::Delete => {
                 if !matches!(state.file_prompt, FilePrompt::None) {
                     match &mut state.file_prompt {
-                        FilePrompt::NewFile { input, cursor }
-                        | FilePrompt::NewDir { input, cursor }
+                        FilePrompt::NewFile { input, cursor, .. }
+                        | FilePrompt::NewDir { input, cursor, .. }
                         | FilePrompt::Rename { input, cursor, .. }
                         | FilePrompt::GitCommit { input, cursor } => {
                             delete_at(input, cursor);
@@ -598,8 +662,8 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             Action::Char(c) => {
                 if !matches!(state.file_prompt, FilePrompt::None) {
                     match &mut state.file_prompt {
-                        FilePrompt::NewFile { input, cursor }
-                        | FilePrompt::NewDir { input, cursor }
+                        FilePrompt::NewFile { input, cursor, .. }
+                        | FilePrompt::NewDir { input, cursor, .. }
                         | FilePrompt::Rename { input, cursor, .. }
                         | FilePrompt::GitCommit { input, cursor } => {
                             insert_char_at(input, cursor, c);
@@ -1012,10 +1076,9 @@ fn handle_open(state: &mut AppState) -> io::Result<()> {
         return Ok(());
     };
     if entry.is_dir {
-        state.enter_directory(&entry.name);
+        state.enter_directory_path(entry.path);
     } else {
-        let filepath = state.current_path.join(&entry.name);
-        open_entry(state, filepath)?;
+        open_entry(state, entry.path)?;
     }
     Ok(())
 }
@@ -1337,34 +1400,16 @@ fn handle_git_toggle_stage(state: &mut AppState) {
     let prev_idx = state.git_selected;
 
     let res = if entry.is_header {
+        let paths = match state.git_paths_for_section(&entry.display_path) {
+            Ok(p) => p,
+            Err(e) => {
+                state.error_message = Some(e.to_string());
+                return;
+            }
+        };
         match entry.display_path.as_str() {
-            "Staged Changes" => {
-                let paths: Vec<PathBuf> = state
-                    .git_entries
-                    .iter()
-                    .filter(|e| !e.is_header && e.category == GitCategory::Staged)
-                    .map(|e| e.path.clone())
-                    .collect();
-                git_unstage_paths(&state.current_path, &paths)
-            }
-            "Unstaged Changes" => {
-                let paths: Vec<PathBuf> = state
-                    .git_entries
-                    .iter()
-                    .filter(|e| !e.is_header && e.category == GitCategory::Unstaged)
-                    .map(|e| e.path.clone())
-                    .collect();
-                git_stage_paths(&state.current_path, &paths)
-            }
-            "Untracked Files" => {
-                let paths: Vec<PathBuf> = state
-                    .git_entries
-                    .iter()
-                    .filter(|e| !e.is_header && e.category == GitCategory::Untracked)
-                    .map(|e| e.path.clone())
-                    .collect();
-                git_stage_paths(&state.current_path, &paths)
-            }
+            "Staged Changes" => git_unstage_paths(&state.current_path, &paths),
+            "Unstaged Changes" | "Untracked Files" => git_stage_paths(&state.current_path, &paths),
             _ => Ok(()),
         }
     } else {
@@ -1618,7 +1663,7 @@ fn handle_edit(
             if entry.is_dir {
                 return Ok(());
             }
-            state.current_path.join(&entry.name)
+            entry.path
         }
         _ => return Ok(()),
     };
@@ -1628,7 +1673,7 @@ fn handle_edit(
 
 fn apply_file_prompt(state: &mut AppState) {
     let prompt = std::mem::replace(&mut state.file_prompt, FilePrompt::None);
-    let result = match prompt {
+    let result: Result<Option<PathBuf>, io::Error> = match prompt {
         FilePrompt::None | FilePrompt::ActionMenu => return,
         FilePrompt::GitCommit { input, cursor } => {
             let msg = input.trim();
@@ -1651,39 +1696,72 @@ fn apply_file_prompt(state: &mut AppState) {
             }
             return;
         }
-        FilePrompt::NewFile { input, .. } => {
-            filesystem::create_file_or_dir(&state.current_path, &input, false).map(Some)
+        FilePrompt::NewFile {
+            base_dir, input, ..
+        } => {
+            let res = filesystem::create_file_or_dir(&base_dir, &input, false);
+            res.map(|top| {
+                if base_dir != state.current_path {
+                    state.expanded_dirs.insert(base_dir.clone());
+                }
+                Some(base_dir.join(top))
+            })
         }
-        FilePrompt::NewDir { input, .. } => {
-            filesystem::create_file_or_dir(&state.current_path, &input, true).map(Some)
+        FilePrompt::NewDir {
+            base_dir, input, ..
+        } => {
+            let res = filesystem::create_file_or_dir(&base_dir, &input, true);
+            res.map(|top| {
+                if base_dir != state.current_path {
+                    state.expanded_dirs.insert(base_dir.clone());
+                }
+                Some(base_dir.join(top))
+            })
         }
         FilePrompt::Rename {
-            original, input, ..
-        } => filesystem::rename_entry(&state.current_path, &original, &input).map(Some),
-        FilePrompt::ConfirmDelete { name, .. } => {
-            filesystem::delete_entry(&state.current_path, &name).map(|()| None)
+            parent_dir,
+            original,
+            input,
+            ..
+        } => {
+            let old_path = parent_dir.join(&original);
+            let res = filesystem::rename_entry(&parent_dir, &original, &input);
+            res.map(|new_name| {
+                let new_path = parent_dir.join(new_name);
+                if state.expanded_dirs.remove(&old_path) {
+                    state.expanded_dirs.insert(new_path.clone());
+                }
+                Some(new_path)
+            })
+        }
+        FilePrompt::ConfirmDelete {
+            parent_dir, name, ..
+        } => {
+            let target = parent_dir.join(&name);
+            filesystem::delete_entry(&parent_dir, &name).map(|()| {
+                state.expanded_dirs.retain(|p| !p.starts_with(&target));
+                None
+            })
         }
     };
 
     match result {
-        Ok(select_name) => {
+        Ok(select_path) => {
             if let Err(e) = state.refresh() {
                 state.error_message = Some(format!("Refresh failed: {}", e));
                 return;
             }
-            if let Some(name) = select_name {
-                if let Some(pos) = state.entries.iter().position(|e| e.name == name) {
+            if let Some(target_path) = select_path {
+                if let Some(pos) = state.entries.iter().position(|e| e.path == target_path) {
                     state.selected_index = pos;
-                } else if !state.show_hidden
-                    && state.current_path.join(&name).symlink_metadata().is_ok()
-                {
+                } else if !state.show_hidden && target_path.symlink_metadata().is_ok() {
                     // Reveal hidden entries so a newly created/renamed dotfile or hidden entry is visible and selected.
                     state.show_hidden = true;
                     if let Err(e) = state.refresh() {
                         state.error_message = Some(format!("Refresh failed: {}", e));
                         return;
                     }
-                    if let Some(pos) = state.entries.iter().position(|e| e.name == name) {
+                    if let Some(pos) = state.entries.iter().position(|e| e.path == target_path) {
                         state.selected_index = pos;
                     }
                 }
@@ -1712,7 +1790,7 @@ fn handle_builtin_edit(state: &mut AppState) {
             if entry.is_dir {
                 return;
             }
-            (state.current_path.join(&entry.name), 0)
+            (entry.path, 0)
         }
         _ => return,
     };

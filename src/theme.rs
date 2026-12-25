@@ -33,6 +33,7 @@ pub const KEY_FG: Color = Color::Indexed(253); // Crisp keycap label
 // Shared glyph constants (pure Unicode, no Nerd Font required)
 pub const SELECT_BAR: &str = "▌";
 pub const DIR_GLYPH: &str = "▸ ";
+pub const DIR_EXPANDED_GLYPH: &str = "▾ ";
 pub const FILE_GLYPH: &str = "  ";
 pub const LINK_GLYPH: &str = "↪ ";
 pub const EXEC_GLYPH: &str = "▪ ";

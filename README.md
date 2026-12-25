@@ -68,6 +68,8 @@ peek --version          # show version
 | `↑`/`↓` `j`/`k`       | Move selection             | Scroll / cycle matches       | Move cursor               | Move selection        |
 | `Ctrl+↑`/`↓` `PgUp`/`PgDn` | Jump 10 rows          | Scroll 10 lines              | Jump page / 10 lines      | Jump 10 rows          |
 | `Enter` `l`           | Open dir / view file       | —                            | Newline (auto-indent)     | Show diff / combined  |
+| `Space` / `→`         | Expand/collapse (Space folds parent on child) | Pan right (when unwrapped) | — | Expand/collapse section (Space folds parent on file) |
+| `←`                   | Collapse / parent folder   | Pan left (when unwrapped)    | Move cursor left          | Collapse / section header |
 | `Esc`                 | Parent dir (remembers child) | Exit viewer / back to git  | Exit (prompts if unsaved) | Exit to browse        |
 | `e`                   | Quick edit file (built-in) | Quick edit at current line   | —                         | —                     |
 | `E`                   | Edit in `$EDITOR` / `edit` | Edit in `$EDITOR` / `edit`   | —                         | —                     |
@@ -76,7 +78,7 @@ peek --version          # show version
 | `r` / `d`             | Rename / delete (confirm)  | —                            | —                         | —                     |
 | `.`                   | Toggle hidden files/dirs   | —                            | —                         | —                     |
 | `g`                   | Enter git status           | Cycle diffs / show file      | —                         | Exit to browse        |
-| `s` / `Space`         | —                          | —                            | —                         | Stage / unstage file or group |
+| `s`                   | —                          | —                            | —                         | Stage / unstage file or group |
 | `c`                   | —                          | —                            | —                         | Commit staged changes (`-m`) |
 | `h`                   | —                          | —                            | —                         | View recent commit log       |
 | `Ctrl+G` (`:` in View) | —                         | Go to line number            | Go to `[line][:col]`      | —                     |
@@ -119,8 +121,9 @@ Press `g` in browse mode to open git status. Files are grouped as
 - `Enter` on a file to view its diff (staged, unstaged, or untracked).
 - `Enter` on a header (e.g. **Staged Changes**) to view a combined diff
   of all files in that category.
-- `s` / `Space` to stage an unstaged/untracked file or unstage a staged file
-  (also works on section headers to stage/unstage that whole group).
+- `Space` / `→` to expand or collapse section headers (`Space` on a file folds its section; `←` jumps to header then collapses).
+- `s` to stage an unstaged/untracked file or unstage a staged file
+  (also works on section headers — even when collapsed).
 - `c` to commit staged changes with a single-line message (`git commit -m`).
 - `h` to view the last 100 commits in the read-only Viewer (`/` search, `w` wrap, `Esc` back).
 - `g` in viewer mode cycles between the current file, its staged diff,

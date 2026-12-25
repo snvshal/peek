@@ -39,6 +39,8 @@ fn main() -> io::Result<()> {
             println!("  \u{2191}\u{2193}/j/k            Move / scroll");
             println!("  Ctrl+\u{2191}\u{2193}/PgUp/Dn  Fast scroll (10 lines)");
             println!("  Enter/l           Open directory or file");
+            println!("  Space/\u{2192}           Expand/collapse folder or Git section");
+            println!("  \u{2190}                 Collapse or jump to parent/header");
             println!("  Esc               Parent directory / exit mode");
             println!("  e                 Quick edit file (built-in)");
             println!("  E                 Edit file in $EDITOR / edit");
@@ -47,7 +49,7 @@ fn main() -> io::Result<()> {
             println!("  r / d             Rename / delete (with confirm)");
             println!("  .                 Toggle OS-hidden files/folders");
             println!("  g                 Git status / cycle diffs");
-            println!("  s / Space         Stage or unstage file/group (Git mode)");
+            println!("  s                 Stage or unstage file/group (Git mode)");
             println!("  c                 Commit staged changes (Git mode)");
             println!("  h                 View recent commit log (Git mode)");
             println!("  Ctrl+G / :        Go to line ([line][:col] in Edit)");

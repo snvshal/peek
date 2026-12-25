@@ -41,6 +41,9 @@ pub enum Action {
     ToggleWholeWord,
     ToggleWrap,
     ToggleHidden,
+    ToggleExpand,
+    ToggleSpace,
+    CollapseOrParent,
     GitMode,
     GitToggleStage,
     GitCommit,
@@ -78,6 +81,7 @@ pub fn poll_action(
                     KeyCode::Enter if ctrl => Ok(Action::Cancel),
                     KeyCode::Enter => Ok(Action::Open),
                     KeyCode::Char('l') if !ctrl && !alt => Ok(Action::Open),
+                    KeyCode::Char(' ') if !ctrl && !alt => Ok(Action::ToggleSpace),
                     KeyCode::Char('a') if !ctrl && !alt => Ok(Action::Cancel),
                     KeyCode::Esc => Ok(Action::Cancel),
                     _ => Ok(Action::None),
@@ -205,6 +209,7 @@ pub fn poll_action(
                 }
                 Mode::Browse => {
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    let alt = key.modifiers.contains(KeyModifiers::ALT);
                     match key.code {
                         KeyCode::Up if ctrl => Ok(Action::FastUp),
                         KeyCode::Down if ctrl => Ok(Action::FastDown),
@@ -214,6 +219,9 @@ pub fn poll_action(
                         KeyCode::Down | KeyCode::Char('j') => Ok(Action::Down),
                         KeyCode::Enter if ctrl => Ok(Action::ToggleActionMenu),
                         KeyCode::Enter | KeyCode::Char('l') => Ok(Action::Open),
+                        KeyCode::Char(' ') if !ctrl && !alt => Ok(Action::ToggleSpace),
+                        KeyCode::Right if !ctrl && !alt => Ok(Action::ToggleExpand),
+                        KeyCode::Left if !ctrl && !alt => Ok(Action::CollapseOrParent),
                         KeyCode::Char('a') => Ok(Action::ToggleActionMenu),
                         KeyCode::Char('e') => Ok(Action::Edit),
                         KeyCode::Char('E') => Ok(Action::ExternalEdit),
@@ -225,11 +233,7 @@ pub fn poll_action(
                         KeyCode::Esc => Ok(Action::ParentDir),
                         KeyCode::Char('f') => Ok(Action::ActivateSearch),
                         KeyCode::Char('/') => Ok(Action::RepoSearch),
-                        KeyCode::Char('.')
-                            if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) =>
-                        {
-                            Ok(Action::ToggleHidden)
-                        }
+                        KeyCode::Char('.') if !ctrl && !alt => Ok(Action::ToggleHidden),
                         KeyCode::Char('g') => Ok(Action::GitMode),
                         _ => Ok(Action::None),
                     }
@@ -245,9 +249,10 @@ pub fn poll_action(
                         KeyCode::Up | KeyCode::Char('k') => Ok(Action::Up),
                         KeyCode::Down | KeyCode::Char('j') => Ok(Action::Down),
                         KeyCode::Enter | KeyCode::Char('l') => Ok(Action::Open),
-                        KeyCode::Char('s') | KeyCode::Char(' ') if !ctrl && !alt => {
-                            Ok(Action::GitToggleStage)
-                        }
+                        KeyCode::Char(' ') if !ctrl && !alt => Ok(Action::ToggleSpace),
+                        KeyCode::Right if !ctrl && !alt => Ok(Action::ToggleExpand),
+                        KeyCode::Left if !ctrl && !alt => Ok(Action::CollapseOrParent),
+                        KeyCode::Char('s') if !ctrl && !alt => Ok(Action::GitToggleStage),
                         KeyCode::Char('c') if !ctrl && !alt => Ok(Action::GitCommit),
                         KeyCode::Char('h') if !ctrl && !alt => Ok(Action::GitLog),
                         KeyCode::Char('g') | KeyCode::Esc => Ok(Action::ExitMode),

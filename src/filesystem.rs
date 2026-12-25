@@ -1,17 +1,59 @@
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use crate::state::FileEntry;
 
+#[cfg(test)]
 pub fn read_directory(path: &Path, show_hidden: bool) -> std::io::Result<Vec<FileEntry>> {
+    read_directory_depth(path, show_hidden, 0)
+}
+
+pub fn read_directory_tree(
+    root: &Path,
+    show_hidden: bool,
+    expanded: &HashSet<PathBuf>,
+) -> std::io::Result<Vec<FileEntry>> {
+    let mut out = Vec::new();
+    collect_tree_entries(root, 0, show_hidden, expanded, &mut out)?;
+    Ok(out)
+}
+
+fn collect_tree_entries(
+    dir: &Path,
+    depth: usize,
+    show_hidden: bool,
+    expanded: &HashSet<PathBuf>,
+    out: &mut Vec<FileEntry>,
+) -> std::io::Result<()> {
+    let entries = read_directory_depth(dir, show_hidden, depth)?;
+    for mut entry in entries {
+        let should_expand = entry.is_dir && !entry.is_symlink && expanded.contains(&entry.path);
+        entry.is_expanded = should_expand;
+        let child_path = entry.path.clone();
+        out.push(entry);
+        if should_expand {
+            // Ignore unreadable subdirectories so one permission error doesn't break Browse.
+            let _ = collect_tree_entries(&child_path, depth + 1, show_hidden, expanded, out);
+        }
+    }
+    Ok(())
+}
+
+fn read_directory_depth(
+    path: &Path,
+    show_hidden: bool,
+    depth: usize,
+) -> std::io::Result<Vec<FileEntry>> {
     let mut entries = Vec::new();
 
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
+        let entry_path = entry.path();
 
-        let sym_meta = fs::symlink_metadata(entry.path())?;
+        let sym_meta = fs::symlink_metadata(&entry_path)?;
         let is_hidden = is_hidden_entry(&name, &sym_meta);
         if !show_hidden && is_hidden {
             continue;
@@ -19,7 +61,7 @@ pub fn read_directory(path: &Path, show_hidden: bool) -> std::io::Result<Vec<Fil
         let is_symlink = sym_meta.file_type().is_symlink();
 
         let is_dir = if is_symlink {
-            entry.path().is_dir()
+            entry_path.is_dir()
         } else {
             sym_meta.is_dir()
         };
@@ -34,6 +76,9 @@ pub fn read_directory(path: &Path, show_hidden: bool) -> std::io::Result<Vec<Fil
 
         entries.push(FileEntry {
             name,
+            path: entry_path,
+            depth,
+            is_expanded: false,
             is_dir,
             is_symlink,
             is_executable,
@@ -369,6 +414,36 @@ mod tests {
             let found = hidden_on.iter().find(|e| e.name == ".github_test").unwrap();
             assert!(found.is_hidden);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tree_loader_expands_only_requested_dirs() {
+        let dir = make_temp_dir("tree");
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("inside.txt"), "hi").unwrap();
+        fs::write(dir.join("top.txt"), "yo").unwrap();
+
+        // Collapsed: only direct children
+        let collapsed = read_directory_tree(&dir, false, &HashSet::new()).unwrap();
+        assert_eq!(collapsed.len(), 2);
+        assert_eq!(collapsed[0].name, "sub");
+        assert!(!collapsed[0].is_expanded);
+        assert_eq!(collapsed[0].depth, 0);
+
+        // Expanded: child appears right under sub with depth 1
+        let mut expanded = HashSet::new();
+        expanded.insert(sub.clone());
+        let open = read_directory_tree(&dir, false, &expanded).unwrap();
+        assert_eq!(open.len(), 3);
+        assert_eq!(open[0].name, "sub");
+        assert!(open[0].is_expanded);
+        assert_eq!(open[1].name, "inside.txt");
+        assert_eq!(open[1].depth, 1);
+        assert_eq!(open[2].name, "top.txt");
+        assert_eq!(open[2].depth, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

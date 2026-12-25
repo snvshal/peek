@@ -377,13 +377,15 @@ fn render_browse_list_screen(frame: &mut Frame, area: Rect, state: &mut AppState
 
     if has_top_bar {
         let (prompt, input, cursor, hint) = match &state.file_prompt {
-            FilePrompt::NewFile { input, cursor } => (
+            FilePrompt::NewFile { input, cursor, .. } => (
                 " New file: ",
                 input.as_str(),
                 *cursor,
                 "end with / for folder ",
             ),
-            FilePrompt::NewDir { input, cursor } => (" New folder: ", input.as_str(), *cursor, ""),
+            FilePrompt::NewDir { input, cursor, .. } => {
+                (" New folder: ", input.as_str(), *cursor, "")
+            }
             FilePrompt::Rename { input, cursor, .. } => {
                 (" Rename to: ", input.as_str(), *cursor, "")
             }
@@ -406,22 +408,22 @@ fn render_browse_list_screen(frame: &mut Frame, area: Rect, state: &mut AppState
         if is_action_menu {
             render_action_menu_bar(frame, bar_area, state);
         } else {
-            let (text, fg) = if let FilePrompt::ConfirmDelete { name, is_dir } = &state.file_prompt
-            {
-                let msg = if *is_dir {
-                    format!(
-                        " Delete folder \"{}/\" and all contents?  [y] Delete   [n/Esc] Cancel",
-                        name
-                    )
+            let (text, fg) =
+                if let FilePrompt::ConfirmDelete { name, is_dir, .. } = &state.file_prompt {
+                    let msg = if *is_dir {
+                        format!(
+                            " Delete folder \"{}/\" and all contents?  [y] Delete   [n/Esc] Cancel",
+                            name
+                        )
+                    } else {
+                        format!(" Delete \"{}\"?  [y] Delete   [n/Esc] Cancel", name)
+                    };
+                    (msg, theme::ERROR)
+                } else if let Some(err) = &state.error_message {
+                    (format!(" ! {}", err), theme::ERROR)
                 } else {
-                    format!(" Delete \"{}\"?  [y] Delete   [n/Esc] Cancel", name)
+                    (String::new(), theme::MUTED)
                 };
-                (msg, theme::ERROR)
-            } else if let Some(err) = &state.error_message {
-                (format!(" ! {}", err), theme::ERROR)
-            } else {
-                (String::new(), theme::MUTED)
-            };
             let pad = (bar_area.width as usize).saturating_sub(text.width());
             let line = Line::from(vec![
                 Span::styled(
@@ -451,9 +453,22 @@ fn render_action_menu_bar(frame: &mut Frame, area: Rect, state: &AppState) {
     let title = if let Some(entry) = state.selected_entry() {
         if entry.is_dir {
             actions.push(("Enter", "Open"));
+            if !entry.is_symlink {
+                actions.push((
+                    "Space",
+                    if entry.is_expanded {
+                        "Collapse"
+                    } else {
+                        "Expand"
+                    },
+                ));
+            }
         } else {
             actions.push(("e", "Edit"));
             actions.push(("E", "Ext"));
+            if entry.depth > 0 {
+                actions.push(("Space", "Collapse"));
+            }
         }
         if entry.name != ".git" {
             actions.push(("r", "Rename"));
@@ -581,7 +596,12 @@ fn render_browse_entries(frame: &mut Frame, area: Rect, state: &AppState) {
         .map(|(i, entry)| {
             let is_selected = i == state.selected_index;
             let (glyph, suffix, base_fg) = if entry.is_dir {
-                (theme::DIR_GLYPH, "/", theme::DIR)
+                let g = if entry.is_expanded {
+                    theme::DIR_EXPANDED_GLYPH
+                } else {
+                    theme::DIR_GLYPH
+                };
+                (g, "/", theme::DIR)
             } else if entry.is_symlink {
                 (theme::LINK_GLYPH, "@", theme::SYMLINK)
             } else if entry.is_executable {
@@ -590,9 +610,10 @@ fn render_browse_entries(frame: &mut Frame, area: Rect, state: &AppState) {
                 (theme::FILE_GLYPH, "", theme::TEXT)
             };
 
+            let indent = "  ".repeat(entry.depth);
             let raw_name = format!("{}{}", entry.name, suffix);
-            // Layout: [bar/sp][sp][glyph(2)][name][gap][size(9)][sp]
-            let left_fixed = 2 + glyph.width();
+            // Layout: [bar/sp][sp][indent][glyph(2)][name][gap][size(9)][sp]
+            let left_fixed = 2 + indent.len() + glyph.width();
             let right_fixed = if show_sizes { size_col_width + 2 } else { 1 };
             let name_budget = content_width.saturating_sub(left_fixed + right_fixed);
             let display_name = theme::truncate_right(&raw_name, name_budget);
@@ -654,10 +675,13 @@ fn render_browse_entries(frame: &mut Frame, area: Rect, state: &AppState) {
             let mut spans = vec![
                 Span::styled(bar, bar_style),
                 Span::styled(" ", row_fill_style),
-                Span::styled(glyph, glyph_style),
-                Span::styled(display_name, name_style),
-                Span::styled(" ".repeat(gap), row_fill_style),
             ];
+            if !indent.is_empty() {
+                spans.push(Span::styled(indent, row_fill_style));
+            }
+            spans.push(Span::styled(glyph, glyph_style));
+            spans.push(Span::styled(display_name, name_style));
+            spans.push(Span::styled(" ".repeat(gap), row_fill_style));
             if show_sizes {
                 spans.push(Span::styled(size_str, size_style));
             }
@@ -2313,18 +2337,38 @@ fn render_git_status(frame: &mut Frame, state: &mut AppState) {
     let is_commit_prompt = matches!(state.file_prompt, FilePrompt::GitCommit { .. });
     let shortcuts: Vec<(&str, &str)> = if is_commit_prompt {
         vec![("Enter", "Commit"), ("Esc", "Cancel")]
+    } else if state.git_entries.is_empty() {
+        vec![("h", "Log"), ("g/Esc", "Back")]
     } else {
+        let selected = state.git_entries.get(state.git_selected);
+        let stage_label = match selected {
+            Some(e) if e.is_header && e.display_path == "Staged Changes" => "Unstage",
+            Some(e) if !e.is_header && e.category == GitCategory::Staged => "Unstage",
+            _ => "Stage",
+        };
+        let space_label = match selected {
+            Some(e) if e.is_header && state.collapsed_git_sections.contains(&e.display_path) => {
+                "Expand"
+            }
+            _ => "Collapse",
+        };
         vec![
             ("↑↓", "Move"),
             ("Enter", "Diff"),
-            ("s/Space", "Stage"),
+            ("s", stage_label),
+            ("Space", space_label),
             ("c", "Commit"),
             ("h", "Log"),
             ("g/Esc", "Back"),
         ]
     };
 
-    let total_files = state.git_entries.iter().filter(|e| !e.is_header).count();
+    let total_files: usize = state
+        .git_entries
+        .iter()
+        .filter(|e| e.is_header)
+        .map(|e| e.count)
+        .sum();
     let count_label = if total_files == 1 {
         "1 file".to_string()
     } else {
@@ -2468,7 +2512,12 @@ fn render_git_status(frame: &mut Frame, state: &mut AppState) {
                         "Untracked Files" => theme::UNTRACKED,
                         _ => theme::ACCENT,
                     };
-                    let label = format!("▾ {}", entry.display_path);
+                    let glyph = if state.collapsed_git_sections.contains(&entry.display_path) {
+                        "▸"
+                    } else {
+                        "▾"
+                    };
+                    let label = format!("{} {}", glyph, entry.display_path);
                     let count_text = format!(" ({})", entry.count);
                     let used = 2 + label.width() + count_text.width();
                     let gap = content_width.saturating_sub(used);
