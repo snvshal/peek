@@ -73,6 +73,7 @@ pub fn poll_action(
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let alt = key.modifiers.contains(KeyModifiers::ALT);
                 return match key.code {
+                    KeyCode::Char('c') if ctrl => Ok(Action::Cancel),
                     KeyCode::Char('e') if !ctrl && !alt => Ok(Action::Edit),
                     KeyCode::Char('E') if !ctrl && !alt => Ok(Action::ExternalEdit),
                     KeyCode::Char('n') if !ctrl && !alt => Ok(Action::NewFile),
@@ -92,6 +93,7 @@ pub fn poll_action(
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let alt = key.modifiers.contains(KeyModifiers::ALT);
                 return match key.code {
+                    KeyCode::Char('c') if ctrl => Ok(Action::Cancel),
                     KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl && !alt => Ok(Action::Open),
                     KeyCode::Char('n') | KeyCode::Char('N') if !ctrl && !alt => Ok(Action::Cancel),
                     KeyCode::Esc => Ok(Action::Cancel),
@@ -101,6 +103,7 @@ pub fn poll_action(
             if prompt_mode == PromptMode::Text {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 return match key.code {
+                    KeyCode::Char('c') if ctrl => Ok(Action::Cancel),
                     KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
                         Ok(Action::Char(c))
                     }
@@ -116,8 +119,10 @@ pub fn poll_action(
                 };
             }
             if goto_line_active {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let allow_colon = mode == Mode::Edit;
                 return match key.code {
+                    KeyCode::Char('c') if ctrl => Ok(Action::Cancel),
                     KeyCode::Char(c) if c.is_ascii_digit() || (allow_colon && c == ':') => {
                         Ok(Action::Char(c))
                     }
@@ -136,6 +141,7 @@ pub fn poll_action(
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let alt = key.modifiers.contains(KeyModifiers::ALT);
                 return match key.code {
+                    KeyCode::Char('c') if ctrl => Ok(Action::Cancel),
                     KeyCode::Char(c) if alt => match c {
                         'c' => Ok(Action::ToggleCaseSensitive),
                         'w' => Ok(Action::ToggleWholeWord),
@@ -160,6 +166,7 @@ pub fn poll_action(
                 Mode::Edit => {
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                     match key.code {
+                        KeyCode::Char('c') if ctrl => Ok(Action::ExitMode),
                         KeyCode::Char('s') if ctrl => Ok(Action::Save),
                         KeyCode::Char('q') if ctrl => Ok(Action::ExitMode),
                         KeyCode::Char('z') if ctrl => Ok(Action::Undo),
@@ -193,6 +200,7 @@ pub fn poll_action(
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                     let alt = key.modifiers.contains(KeyModifiers::ALT);
                     match key.code {
+                        KeyCode::Char('c') if ctrl => Ok(Action::Quit),
                         KeyCode::Up if ctrl => Ok(Action::FastUp),
                         KeyCode::Down if ctrl => Ok(Action::FastDown),
                         KeyCode::PageUp => Ok(Action::FastUp),
@@ -220,6 +228,7 @@ pub fn poll_action(
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                     let alt = key.modifiers.contains(KeyModifiers::ALT);
                     match key.code {
+                        KeyCode::Char('c') if ctrl => Ok(Action::Quit),
                         KeyCode::Up if ctrl => Ok(Action::FastUp),
                         KeyCode::Down if ctrl => Ok(Action::FastDown),
                         KeyCode::PageUp => Ok(Action::FastUp),
@@ -254,6 +263,7 @@ pub fn poll_action(
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                     let alt = key.modifiers.contains(KeyModifiers::ALT);
                     match key.code {
+                        KeyCode::Char('c') if ctrl => Ok(Action::Quit),
                         KeyCode::Up if ctrl => Ok(Action::FastUp),
                         KeyCode::Down if ctrl => Ok(Action::FastDown),
                         KeyCode::PageUp => Ok(Action::FastUp),

@@ -134,9 +134,16 @@ pub fn is_hidden_entry(_metadata: &fs::Metadata) -> bool {
 }
 
 fn has_invalid_segment_chars(seg: &str) -> bool {
-    seg.chars().any(|c| {
-        c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '/' | '\\')
-    })
+    const ALWAYS_INVALID: &[char] = &['/', '\\'];
+    #[cfg(windows)]
+    const PLATFORM_INVALID: &[char] = &['<', '>', ':', '"', '|', '?', '*'];
+    #[cfg(target_os = "macos")]
+    const PLATFORM_INVALID: &[char] = &[':'];
+    #[cfg(not(any(windows, target_os = "macos")))]
+    const PLATFORM_INVALID: &[char] = &[];
+
+    seg.chars()
+        .any(|c| c.is_control() || ALWAYS_INVALID.contains(&c) || PLATFORM_INVALID.contains(&c))
 }
 
 fn validate_single_name(name: &str, trim: bool) -> io::Result<&str> {
@@ -342,7 +349,15 @@ mod tests {
         assert!(create_file_or_dir(&dir, "../escape.txt", false).is_err());
         assert!(create_file_or_dir(&dir, "/abs.txt", false).is_err());
         assert!(create_file_or_dir(&dir, "   ", false).is_err());
+        #[cfg(any(windows, target_os = "macos"))]
         assert!(create_file_or_dir(&dir, "bad:name.txt", false).is_err());
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            // ':' and shell metacharacters are legal in Linux file names.
+            let created = create_file_or_dir(&dir, "bad:name?.txt", false).unwrap();
+            assert_eq!(created, "bad:name?.txt");
+            assert!(dir.join("bad:name?.txt").is_file());
+        }
         assert!(rename_entry(&dir, ".git", "other").is_err());
         assert!(rename_entry(&dir, "a.txt", "b/c.txt").is_err());
         assert!(delete_entry(&dir, ".git").is_err());
