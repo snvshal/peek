@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mode {
@@ -104,6 +105,39 @@ pub struct GitEntry {
     pub count: usize,
 }
 
+type GitStatusGroups = (Vec<GitEntry>, Vec<GitEntry>, Vec<GitEntry>);
+
+/// File metadata snapshot used to detect on-disk changes while viewing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewSignature {
+    pub file: Option<(SystemTime, u64)>,
+    pub index: Option<(SystemTime, u64)>,
+    pub head: Option<(SystemTime, u64)>,
+}
+
+fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+pub(crate) fn compute_view_signature(state: &AppState) -> ViewSignature {
+    let track_git = state.view_from_git || state.view_diff_state != ViewDiffState::Normal;
+    let (index, head) = if track_git {
+        state
+            .view_git_meta
+            .as_ref()
+            .map(|(idx, hd)| (file_stamp(idx), file_stamp(hd)))
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+    ViewSignature {
+        file: file_stamp(&state.view_path),
+        index,
+        head,
+    }
+}
+
 pub struct AppState {
     pub root_path: PathBuf,
     pub current_path: PathBuf,
@@ -124,6 +158,9 @@ pub struct AppState {
     pub view_is_binary: bool,
     pub view_truncated: bool,
     pub view_line_count: usize,
+    pub view_update_notice: Option<(String, Instant)>,
+    pub view_signature: Option<ViewSignature>,
+    pub view_git_meta: Option<(PathBuf, PathBuf)>,
     pub search_mode: SearchMode,
     pub search_query: String,
     pub search_cursor: usize,
@@ -135,7 +172,12 @@ pub struct AppState {
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub search_tool_error: Option<String>,
+    pub search_query_error: Option<String>,
+    pub search_loading: bool,
+    pub search_truncated: bool,
     pub git_entries: Vec<GitEntry>,
+    pub git_groups_cache: GitStatusGroups,
+    pub git_status_truncated: bool,
     pub git_selected: usize,
     pub git_scroll: usize,
     pub view_diff_state: ViewDiffState,
@@ -182,6 +224,9 @@ impl AppState {
             view_is_binary: false,
             view_truncated: false,
             view_line_count: 0,
+            view_update_notice: None,
+            view_signature: None,
+            view_git_meta: None,
             search_mode: SearchMode::Off,
             search_query: String::new(),
             search_cursor: 0,
@@ -193,7 +238,12 @@ impl AppState {
             case_sensitive: false,
             whole_word: false,
             search_tool_error: None,
+            search_query_error: None,
+            search_loading: false,
+            search_truncated: false,
             git_entries: Vec::new(),
+            git_groups_cache: (Vec::new(), Vec::new(), Vec::new()),
+            git_status_truncated: false,
             git_selected: 0,
             git_scroll: 0,
             view_diff_state: ViewDiffState::Normal,
@@ -427,6 +477,7 @@ impl AppState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn enter_view(
         &mut self,
         path: PathBuf,
@@ -434,6 +485,7 @@ impl AppState {
         diff_state: ViewDiffState,
         from_git: bool,
         file_status: Option<String>,
+        truncated: bool,
     ) {
         self.view_line_count = content.lines().count();
         self.view_path = path;
@@ -448,7 +500,10 @@ impl AppState {
         self.view_from_git = from_git;
         self.view_file_status = file_status;
         self.view_is_binary = false;
-        self.view_truncated = false;
+        self.view_truncated = truncated;
+        self.view_update_notice = None;
+        self.view_signature = None;
+        self.view_git_meta = None;
         self.error_message = None;
         self.mode = Mode::View;
     }
@@ -545,6 +600,9 @@ impl AppState {
         self.case_sensitive = false;
         self.whole_word = false;
         self.search_tool_error = Self::check_fd();
+        self.search_query_error = None;
+        self.search_loading = false;
+        self.search_truncated = false;
     }
 
     pub fn enter_content_search(&mut self) {
@@ -557,6 +615,9 @@ impl AppState {
         self.case_sensitive = false;
         self.whole_word = false;
         self.search_tool_error = Self::check_rg();
+        self.search_query_error = None;
+        self.search_loading = false;
+        self.search_truncated = false;
     }
 
     pub fn enter_infile_search(&mut self) {
@@ -567,6 +628,9 @@ impl AppState {
         self.search_current_match = 0;
         self.case_sensitive = false;
         self.whole_word = false;
+        self.search_query_error = None;
+        self.search_loading = false;
+        self.search_truncated = false;
     }
 
     pub fn cancel_search(&mut self) {
@@ -581,6 +645,9 @@ impl AppState {
         self.case_sensitive = false;
         self.whole_word = false;
         self.search_tool_error = None;
+        self.search_query_error = None;
+        self.search_loading = false;
+        self.search_truncated = false;
     }
 
     fn check_fd() -> Option<String> {
@@ -621,6 +688,15 @@ impl AppState {
     }
 
     pub fn update_infile_search(&mut self) {
+        self.update_infile_search_inner(true);
+    }
+
+    pub fn refresh_infile_search_preserving_position(&mut self) {
+        self.update_infile_search_inner(false);
+    }
+
+    fn update_infile_search_inner(&mut self, jump_to_first: bool) {
+        let prev_match = self.search_current_match;
         self.search_matches.clear();
         self.search_current_match = 0;
         if self.search_query.is_empty() {
@@ -646,8 +722,12 @@ impl AppState {
         }
         self.search_matches = matches;
         if !self.search_matches.is_empty() {
-            self.search_current_match = 0;
-            self.view_pending_line = Some(self.search_matches[0].0);
+            if jump_to_first {
+                self.search_current_match = 0;
+                self.view_pending_line = Some(self.search_matches[0].0);
+            } else {
+                self.search_current_match = prev_match.min(self.search_matches.len() - 1);
+            }
         }
     }
 
@@ -774,136 +854,38 @@ impl AppState {
     }
 
     pub fn get_git_branch(&self) -> Option<String> {
-        let output = Command::new("git")
-            .args(["branch", "--show-current"])
-            .current_dir(&self.current_path)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        if output.status.success() {
-            let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !branch.is_empty() {
-                return Some(branch);
-            }
-        }
-        // Fallback to rev-parse
-        let output = Command::new("git")
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .current_dir(&self.current_path)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        if output.status.success() {
-            let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !branch.is_empty() {
-                return Some(branch);
-            }
-        }
-        None
+        crate::git::get_branch(&self.current_path)
     }
 
-    fn read_git_status_groups(&self) -> io::Result<(Vec<GitEntry>, Vec<GitEntry>, Vec<GitEntry>)> {
+    fn read_git_status_groups(&self) -> io::Result<(GitStatusGroups, bool)> {
         let repo_root = self
             .get_repo_root()
             .ok_or_else(|| io::Error::other("Not a git repository"))?;
+        let res = crate::git::read_status(&repo_root, None)?;
+        Ok((res.groups, res.truncated))
+    }
 
-        let output = Command::new("git")
-            .args(["status", "--porcelain"])
-            .current_dir(&repo_root)
-            .stdin(std::process::Stdio::null())
-            .output()?;
-
-        if !output.status.success() {
-            return Err(io::Error::other("Failed to get git status"));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-
-        let mut staged = Vec::new();
-        let mut unstaged = Vec::new();
-        let mut untracked = Vec::new();
-
-        for line in stdout.lines() {
-            if line.len() < 4 {
-                continue;
-            }
-            let x = line.chars().nth(0).unwrap_or(' ');
-            let y = line.chars().nth(1).unwrap_or(' ');
-
-            let path_part = &line[3..];
-            // Remove quotes if present and unescape C-style escapes
-            let clean_path = if path_part.starts_with('"') && path_part.ends_with('"') {
-                unescape_git_path(&path_part[1..path_part.len() - 1])
-            } else {
-                path_part.to_string()
-            };
-
-            // Check for rename "path1 -> path2"
-            let final_path = if clean_path.contains(" -> ") {
-                clean_path
-                    .split(" -> ")
-                    .last()
-                    .unwrap_or(&clean_path)
-                    .to_string()
-            } else {
-                clean_path
-            };
-
-            let abs_path = repo_root.join(&final_path);
-            let display_path = final_path;
-
-            // 1. Staged Changes
-            if x != ' ' && x != '?' && x != '!' {
-                staged.push(GitEntry {
-                    path: abs_path.clone(),
-                    display_path: display_path.clone(),
-                    status: x.to_string(),
-                    is_header: false,
-                    category: GitCategory::Staged,
-                    count: 0,
-                });
-            }
-
-            // 2. Unstaged Changes
-            if y != ' ' && y != '?' && y != '!' {
-                unstaged.push(GitEntry {
-                    path: abs_path.clone(),
-                    display_path: display_path.clone(),
-                    status: y.to_string(),
-                    is_header: false,
-                    category: GitCategory::Unstaged,
-                    count: 0,
-                });
-            }
-
-            // 3. Untracked Files
-            if x == '?' && y == '?' {
-                untracked.push(GitEntry {
-                    path: abs_path,
-                    display_path,
-                    status: "?".to_string(),
-                    is_header: false,
-                    category: GitCategory::Untracked,
-                    count: 0,
-                });
-            }
-        }
-
-        Ok((staged, unstaged, untracked))
+    pub fn refresh_view_signature(&mut self) {
+        self.view_git_meta = if self.view_from_git || self.view_diff_state != ViewDiffState::Normal
+        {
+            crate::git::metadata_paths(&self.current_path)
+        } else {
+            None
+        };
+        self.view_signature = Some(compute_view_signature(self));
     }
 
     pub fn git_paths_for_section(&self, section: &str) -> io::Result<Vec<PathBuf>> {
-        let (staged, unstaged, untracked) = self.read_git_status_groups()?;
-        let items = match section {
-            "Staged Changes" => staged,
-            "Unstaged Changes" => unstaged,
-            "Untracked Files" => untracked,
-            _ => Vec::new(),
-        };
-        Ok(items.into_iter().map(|e| e.path).collect())
+        crate::git::section_paths(&self.current_path, section, None)
     }
 
-    pub fn refresh_git_preserving_selection(&mut self) -> io::Result<()> {
+    /// Apply freshly loaded git status while keeping the current selection/scroll.
+    pub fn apply_git_refresh(
+        &mut self,
+        groups: GitStatusGroups,
+        truncated: bool,
+        branch: Option<String>,
+    ) {
         let prev_idx = self.git_selected;
         let prev_scroll = self.git_scroll;
         let prev_key = self.git_entries.get(self.git_selected).map(|e| {
@@ -915,8 +897,12 @@ impl AppState {
             )
         });
 
-        self.load_git_entries()?;
-        self.git_branch = self.get_git_branch();
+        self.git_groups_cache = groups;
+        self.git_status_truncated = truncated;
+        if let Some(branch) = branch {
+            self.git_branch = Some(branch);
+        }
+        self.rebuild_git_entries();
 
         if !self.git_entries.is_empty() {
             let restored = prev_key.and_then(|(is_header, display_path, category, path)| {
@@ -932,12 +918,28 @@ impl AppState {
                 restored.unwrap_or_else(|| prev_idx.min(self.git_entries.len() - 1));
             self.git_scroll = prev_scroll.min(self.git_entries.len().saturating_sub(1));
         }
+    }
+
+    pub fn refresh_git_preserving_selection(&mut self) -> io::Result<()> {
+        let repo_root = self
+            .get_repo_root()
+            .ok_or_else(|| io::Error::other("Not a git repository"))?;
+        let res = crate::git::read_status(&repo_root, None)?;
+        self.apply_git_refresh(res.groups, res.truncated, res.branch);
         Ok(())
     }
 
     pub fn load_git_entries(&mut self) -> io::Result<()> {
-        let (staged, unstaged, untracked) = self.read_git_status_groups()?;
+        let (groups, truncated) = self.read_git_status_groups()?;
+        self.git_groups_cache = groups;
+        self.git_status_truncated = truncated;
+        self.rebuild_git_entries();
+        Ok(())
+    }
 
+    /// Rebuild visible git entries from cached status without spawning `git status` again.
+    pub fn rebuild_git_entries(&mut self) {
+        let (staged, unstaged, untracked) = self.git_groups_cache.clone();
         let mut entries = Vec::new();
 
         if !staged.is_empty() {
@@ -996,8 +998,6 @@ impl AppState {
         {
             self.git_selected = 1;
         }
-
-        Ok(())
     }
 
     fn git_section_for_entry(entry: &GitEntry) -> &'static str {
@@ -1029,10 +1029,7 @@ impl AppState {
         if !self.collapsed_git_sections.remove(&section) {
             self.collapsed_git_sections.insert(section.clone());
         }
-        if let Err(e) = self.load_git_entries() {
-            self.error_message = Some(e.to_string());
-            return;
-        }
+        self.rebuild_git_entries();
         if let Some(pos) = self
             .git_entries
             .iter()
@@ -1055,10 +1052,7 @@ impl AppState {
             return;
         }
         self.collapsed_git_sections.insert(section.to_string());
-        if let Err(e) = self.load_git_entries() {
-            self.error_message = Some(e.to_string());
-            return;
-        }
+        self.rebuild_git_entries();
         if let Some(pos) = self
             .git_entries
             .iter()
@@ -1193,57 +1187,6 @@ fn is_word_boundary(chars: &[char], pos: usize, len: usize) -> bool {
     let before_ok = pos == 0 || !is_word(&chars[pos - 1]);
     let after_ok = pos + len >= chars.len() || !is_word(&chars[pos + len]);
     before_ok && after_ok
-}
-
-/// Unescape a C-style quoted git path (e.g. `"file\tname"` → `file<tab>name`).
-/// Handles `\t`, `\n`, `\\`, `\"`, and `\NNN` octal escapes.
-fn unescape_git_path(s: &str) -> String {
-    let s_bytes = s.as_bytes();
-    let mut result = Vec::with_capacity(s.len());
-    let mut i = 0;
-    while i < s_bytes.len() {
-        if s_bytes[i] == b'\\' && i + 1 < s_bytes.len() {
-            match s_bytes[i + 1] {
-                b't' => {
-                    result.push(b'\t');
-                    i += 2;
-                }
-                b'n' => {
-                    result.push(b'\n');
-                    i += 2;
-                }
-                b'\\' => {
-                    result.push(b'\\');
-                    i += 2;
-                }
-                b'"' => {
-                    result.push(b'"');
-                    i += 2;
-                }
-                d1 @ b'0'..=b'7' => {
-                    let mut octal = (d1 - b'0') as u32;
-                    i += 2;
-                    for _ in 0..2 {
-                        if i < s_bytes.len() && s_bytes[i] >= b'0' && s_bytes[i] <= b'7' {
-                            octal = octal * 8 + (s_bytes[i] - b'0') as u32;
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    result.push(octal as u8);
-                }
-                _ => {
-                    result.push(b'\\');
-                    i += 1;
-                }
-            }
-        } else {
-            result.push(s_bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&result).to_string()
 }
 
 #[cfg(test)]

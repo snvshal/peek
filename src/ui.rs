@@ -767,16 +767,7 @@ fn render_browse_search_screen(frame: &mut Frame, area: Rect, state: &mut AppSta
         SearchMode::RepoContent => " Search: ",
         _ => " Find: ",
     };
-    let count_str = if !state.search_query.is_empty() && state.search_tool_error.is_none() {
-        let n = state.search_results.len();
-        if n == 1 {
-            "1 match".to_string()
-        } else {
-            format!("{} matches", n)
-        }
-    } else {
-        String::new()
-    };
+    let count_str = search_count_str(state);
 
     render_search_input_bar(
         frame,
@@ -793,6 +784,26 @@ fn render_browse_search_screen(frame: &mut Frame, area: Rect, state: &mut AppSta
 
     state.ensure_search_visible(chunks[2].height as usize);
     render_search_results(frame, chunks[2], state);
+}
+
+fn search_count_str(state: &AppState) -> String {
+    if state.search_query.is_empty()
+        || state.search_loading
+        || state.search_tool_error.is_some()
+        || state.search_query_error.is_some()
+    {
+        return String::new();
+    }
+    let n = state.search_results.len();
+    if n == 0 && state.search_truncated {
+        String::new()
+    } else if n == 1 {
+        "1 match".to_string()
+    } else if state.search_truncated {
+        format!("{}+ matches", n)
+    } else {
+        format!("{} matches", n)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -856,17 +867,25 @@ fn render_search_input_bar(
 }
 
 fn render_search_results(frame: &mut Frame, area: Rect, state: &AppState) {
-    if let Some(err) = &state.search_tool_error {
+    if let Some(err) = state
+        .search_tool_error
+        .as_deref()
+        .or(state.search_query_error.as_deref())
+    {
         let msg = Line::from(vec![
             Span::raw("  "),
-            Span::styled(err.as_str(), theme::error_style()),
+            Span::styled(err, theme::error_style()),
         ]);
         frame.render_widget(Paragraph::new(msg), area);
         return;
     }
 
     if state.search_results.is_empty() {
-        let text = if state.search_query.is_empty() {
+        let text = if state.search_loading {
+            "Searching…"
+        } else if state.search_truncated {
+            "Results truncated — refine your query"
+        } else if state.search_query.is_empty() {
             "Start typing to search…"
         } else {
             "No matches found"
@@ -1025,8 +1044,9 @@ fn render_view(frame: &mut Frame, state: &mut AppState) {
     let show_goto_bar = state.goto_line_active;
     let show_search_bar = !show_goto_bar && state.search_mode == SearchMode::InFile;
     let show_top_bar = show_goto_bar || show_search_bar;
-    let show_trunc_bar = state.view_truncated && state.view_diff_state == ViewDiffState::Normal;
+    let show_trunc_bar = state.view_truncated;
     let show_error_bar = state.error_message.is_some();
+    let show_notice_bar = state.view_update_notice.is_some();
 
     let inner = if show_top_bar {
         if raw_inner.height >= 8 {
@@ -1052,8 +1072,8 @@ fn render_view(frame: &mut Frame, state: &mut AppState) {
         }
         constraints.push(Constraint::Fill(1));
         let min_height_for_bottom = if has_top_bar { 4 } else { 2 };
-        let has_bottom_bar =
-            (show_trunc_bar || show_error_bar) && inner.height >= min_height_for_bottom;
+        let has_bottom_bar = (show_trunc_bar || show_error_bar || show_notice_bar)
+            && inner.height >= min_height_for_bottom;
         if has_bottom_bar {
             constraints.push(Constraint::Length(1));
         }
@@ -1111,6 +1131,13 @@ fn render_view(frame: &mut Frame, state: &mut AppState) {
             let bar_area = chunks[idx];
             let (text, fg) = if let Some(err) = &state.error_message {
                 (format!(" ! {}", err), theme::ERROR)
+            } else if let Some((notice, _)) = &state.view_update_notice {
+                (format!(" ↻ {}", notice), theme::ACCENT)
+            } else if state.view_diff_state != ViewDiffState::Normal {
+                (
+                    " ⚠ Diff truncated — showing first 100 KB".to_string(),
+                    theme::BRANCH,
+                )
             } else {
                 (
                     " ⚠ File truncated — showing first 100 KB".to_string(),
@@ -2497,14 +2524,15 @@ fn render_git_status(frame: &mut Frame, state: &mut AppState) {
 
     let has_top_bar = is_commit_prompt && inner.height >= 3;
     let min_height_for_bottom = if has_top_bar { 4 } else { 2 };
-    let show_error_bar = state.error_message.is_some() && inner.height >= min_height_for_bottom;
+    let show_notice_bar = (state.error_message.is_some() || state.git_status_truncated)
+        && inner.height >= min_height_for_bottom;
     let mut constraints = Vec::new();
     if has_top_bar {
         constraints.push(Constraint::Length(1));
         constraints.push(Constraint::Length(1));
     }
     constraints.push(Constraint::Fill(1));
-    if show_error_bar {
+    if show_notice_bar {
         constraints.push(Constraint::Length(1));
     }
     let chunks = Layout::vertical(constraints).split(inner);
@@ -2665,22 +2693,65 @@ fn render_git_status(frame: &mut Frame, state: &mut AppState) {
         }
     }
 
-    if show_error_bar && cidx < chunks.len() {
+    if show_notice_bar && cidx < chunks.len() {
         let bar_area = chunks[cidx];
-        if let Some(err) = &state.error_message {
-            let text = format!(" ! {}", err);
-            let pad = (bar_area.width as usize).saturating_sub(text.width());
-            let line = Line::from(vec![
-                Span::styled(
-                    text,
-                    Style::new()
-                        .bg(Color::Indexed(236))
-                        .fg(theme::ERROR)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" ".repeat(pad), Style::new().bg(Color::Indexed(236))),
-            ]);
-            frame.render_widget(Paragraph::new(line), bar_area);
-        }
+        let (text, fg) = if let Some(err) = &state.error_message {
+            (format!(" ! {}", err), theme::ERROR)
+        } else {
+            (
+                " ⚠ Git status truncated — showing first 4 MB".to_string(),
+                theme::BRANCH,
+            )
+        };
+        let pad = (bar_area.width as usize).saturating_sub(text.width());
+        let line = Line::from(vec![
+            Span::styled(
+                text,
+                Style::new()
+                    .bg(Color::Indexed(236))
+                    .fg(fg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ".repeat(pad), Style::new().bg(Color::Indexed(236))),
+        ]);
+        frame.render_widget(Paragraph::new(line), bar_area);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::search_count_str;
+    use crate::state::{AppState, SearchMode};
+
+    #[test]
+    fn search_count_indicates_truncated_results() {
+        let mut state = AppState::new(std::path::PathBuf::from("."));
+        state.search_query = "needle".to_string();
+        assert_eq!(search_count_str(&state), "0 matches");
+
+        state.search_truncated = true;
+        assert_eq!(search_count_str(&state), "");
+
+        state.search_results = vec![crate::state::SearchResult {
+            path: std::path::PathBuf::from("a"),
+            line: 0,
+            content: "a".to_string(),
+        }];
+        assert_eq!(search_count_str(&state), "1 match");
+
+        state.search_results.push(crate::state::SearchResult {
+            path: std::path::PathBuf::from("b"),
+            line: 0,
+            content: "b".to_string(),
+        });
+        assert_eq!(search_count_str(&state), "2+ matches");
+
+        state.search_loading = true;
+        assert_eq!(search_count_str(&state), "");
+
+        state.search_loading = false;
+        state.search_mode = SearchMode::Off;
+        state.search_query_error = Some("bad regex".to_string());
+        assert_eq!(search_count_str(&state), "");
     }
 }

@@ -1,6 +1,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crossterm::execute;
@@ -14,9 +17,13 @@ use crate::buffer::TextBuffer;
 use crate::editor;
 use crate::events::{self, Action};
 use crate::filesystem;
+use crate::git;
+use crate::process::{
+    bytes_to_utf8_capped, drop_partial_last_line, first_stderr_line, run_command_capped,
+};
 use crate::state::{
-    AppState, FilePrompt, Mode, SearchMode, SearchResult, ViewDiffState, backspace_at, delete_at,
-    insert_char_at,
+    AppState, FilePrompt, Mode, SearchMode, SearchResult, ViewDiffState, backspace_at,
+    compute_view_signature, delete_at, insert_char_at,
 };
 use crate::ui;
 use crate::viewer;
@@ -24,22 +31,542 @@ use crate::viewer;
 const FAST_SCROLL_STEP: usize = 10;
 const HORIZONTAL_PAN_STEP: usize = 4;
 const GIT_AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const GIT_AUTO_REFRESH_TRUNCATED_INTERVAL: Duration = Duration::from_secs(15);
+const GIT_AUTO_REFRESH_MAX_INTERVAL: Duration = Duration::from_secs(30);
+
+fn next_git_refresh_interval(elapsed: Duration, truncated: bool) -> Duration {
+    let base = if truncated {
+        GIT_AUTO_REFRESH_TRUNCATED_INTERVAL
+    } else {
+        GIT_AUTO_REFRESH_INTERVAL
+    };
+    let scaled = elapsed.saturating_mul(5);
+    scaled.max(base).min(GIT_AUTO_REFRESH_MAX_INTERVAL)
+}
+const VIEW_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const VIEW_COMBINED_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const VIEW_NOTICE_DURATION: Duration = Duration::from_secs(3);
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
+const MAX_SEARCH_RESULTS: usize = 500;
+const MAX_SEARCH_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+struct SearchResponse {
+    generation: u64,
+    mode: SearchMode,
+    results: Vec<SearchResult>,
+    error: Option<String>,
+    truncated: bool,
+}
+
+struct SearchRunner {
+    tx: mpsc::Sender<SearchResponse>,
+    rx: mpsc::Receiver<SearchResponse>,
+    generation: u64,
+    cancel: Option<Arc<AtomicBool>>,
+    debounce_deadline: Option<Instant>,
+    in_flight: bool,
+    pending_open: bool,
+}
+
+impl SearchRunner {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx,
+            generation: 0,
+            cancel: None,
+            debounce_deadline: None,
+            in_flight: false,
+            pending_open: false,
+        }
+    }
+
+    fn cancel_pending(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.debounce_deadline = None;
+        self.in_flight = false;
+        self.pending_open = false;
+        if let Some(flag) = self.cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn schedule_or_run(&mut self, state: &mut AppState) {
+        match state.search_mode {
+            SearchMode::FileName | SearchMode::RepoContent => {
+                self.cancel_pending();
+                state.search_query_error = None;
+                state.search_truncated = false;
+                state.populate_search_results(Vec::new());
+                if state.search_query.is_empty() || state.search_tool_error.is_some() {
+                    state.search_loading = false;
+                } else {
+                    state.search_loading = true;
+                    self.debounce_deadline = Some(Instant::now() + SEARCH_DEBOUNCE);
+                }
+            }
+            SearchMode::InFile => {
+                self.cancel_pending();
+                state.search_loading = false;
+                state.search_query_error = None;
+                if state.mode == Mode::Edit {
+                    state.update_editor_search();
+                } else {
+                    state.update_infile_search();
+                }
+            }
+            SearchMode::Off => {
+                self.cancel_pending();
+                state.search_loading = false;
+            }
+        }
+    }
+
+    fn dispatch_now(&mut self, state: &mut AppState) {
+        match state.search_mode {
+            SearchMode::FileName | SearchMode::RepoContent => {
+                self.cancel_pending();
+                state.search_query_error = None;
+                state.search_truncated = false;
+                state.populate_search_results(Vec::new());
+                if state.search_tool_error.is_some() || state.search_query.is_empty() {
+                    state.search_loading = false;
+                    return;
+                }
+                let generation = self.generation;
+                let mode = state.search_mode;
+                let query = state.search_query.clone();
+                let dir = state.current_path.clone();
+                let case_sensitive = state.case_sensitive;
+                let whole_word = state.whole_word;
+                let show_hidden = state.show_hidden;
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.cancel = Some(Arc::clone(&cancel));
+                self.in_flight = true;
+                state.search_loading = true;
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let (results, error, truncated) = match mode {
+                        SearchMode::FileName => run_file_search(
+                            &query,
+                            &dir,
+                            case_sensitive,
+                            whole_word,
+                            show_hidden,
+                            Some(&cancel),
+                        ),
+                        SearchMode::RepoContent => run_content_search(
+                            &query,
+                            &dir,
+                            case_sensitive,
+                            whole_word,
+                            show_hidden,
+                            Some(&cancel),
+                        ),
+                        _ => (Vec::new(), None, false),
+                    };
+                    if !cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(SearchResponse {
+                            generation,
+                            mode,
+                            results,
+                            error,
+                            truncated,
+                        });
+                    }
+                });
+            }
+            SearchMode::InFile => {
+                self.cancel_pending();
+                state.search_loading = false;
+                state.search_query_error = None;
+                if state.mode == Mode::Edit {
+                    state.update_editor_search();
+                } else {
+                    state.update_infile_search();
+                }
+            }
+            SearchMode::Off => {
+                self.cancel_pending();
+                state.search_loading = false;
+            }
+        }
+    }
+
+    /// Returns `true` if results are already fresh for the current query and can be opened now.
+    /// Otherwise dispatches any pending debounce immediately and queues open for when results arrive.
+    fn request_open(&mut self, state: &mut AppState) -> bool {
+        if state.search_tool_error.is_some() || state.search_query.is_empty() {
+            return false;
+        }
+        if self.debounce_deadline.is_some() {
+            self.dispatch_now(state);
+            self.pending_open = self.in_flight;
+            return false;
+        }
+        if self.in_flight {
+            self.pending_open = true;
+            return false;
+        }
+        true
+    }
+
+    fn poll(&mut self, state: &mut AppState) -> io::Result<()> {
+        if self.debounce_deadline.is_some_and(|d| Instant::now() >= d) {
+            self.debounce_deadline = None;
+            self.dispatch_now(state);
+        }
+        while let Ok(resp) = self.rx.try_recv() {
+            if resp.generation == self.generation && state.search_mode == resp.mode {
+                self.in_flight = false;
+                self.cancel = None;
+                state.search_loading = false;
+                let has_error = resp.error.is_some();
+                state.search_query_error = resp.error;
+                state.populate_search_results(resp.results);
+                state.search_truncated = resp.truncated;
+                if self.pending_open {
+                    self.pending_open = false;
+                    if !has_error && let Some(result) = state.search_result_entry().cloned() {
+                        open_search_result(state, self, result)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn open_search_result(
+    state: &mut AppState,
+    search_runner: &mut SearchRunner,
+    result: SearchResult,
+) -> io::Result<()> {
+    let mode = state.search_mode;
+    let query = state.search_query.clone();
+    let cs = state.case_sensitive;
+    let ww = state.whole_word;
+    let target_line = result.line;
+    search_runner.cancel_pending();
+    state.cancel_search();
+    open_entry(state, result.path)?;
+    if mode == SearchMode::RepoContent {
+        state.search_mode = SearchMode::InFile;
+        state.search_query = query;
+        state.search_cursor = state.search_query.chars().count();
+        state.case_sensitive = cs;
+        state.whole_word = ww;
+        state.update_infile_search();
+        state.view_pending_line = Some(target_line.saturating_sub(5));
+    }
+    Ok(())
+}
+
+struct GitRefreshResponse {
+    generation: u64,
+    elapsed: Duration,
+    payload: Option<git::GitStatusResult>,
+}
+
+struct GitRefreshRunner {
+    tx: mpsc::Sender<GitRefreshResponse>,
+    rx: mpsc::Receiver<GitRefreshResponse>,
+    generation: u64,
+    cancel: Option<Arc<AtomicBool>>,
+    in_flight: bool,
+    interval: Duration,
+}
+
+impl GitRefreshRunner {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx,
+            generation: 0,
+            cancel: None,
+            in_flight: false,
+            interval: GIT_AUTO_REFRESH_INTERVAL,
+        }
+    }
+
+    fn cancel_pending(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight = false;
+        if let Some(flag) = self.cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn reset_interval(&mut self) {
+        self.interval = GIT_AUTO_REFRESH_INTERVAL;
+    }
+
+    fn dispatch(&mut self, dir: &Path) {
+        if self.in_flight {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let dir = dir.to_path_buf();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(Arc::clone(&cancel));
+        self.in_flight = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let payload = git::repo_root(&dir).and_then(|root| {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                git::read_status(&root, Some(&cancel)).ok()
+            });
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(GitRefreshResponse {
+                    generation,
+                    elapsed: started.elapsed(),
+                    payload,
+                });
+            }
+        });
+    }
+
+    fn poll(&mut self, state: &mut AppState) {
+        while let Ok(resp) = self.rx.try_recv() {
+            if resp.generation == self.generation {
+                self.in_flight = false;
+                self.cancel = None;
+                let truncated = resp.payload.as_ref().is_some_and(|res| res.truncated);
+                self.interval = next_git_refresh_interval(resp.elapsed, truncated);
+                if let Some(res) = resp.payload
+                    && state.mode == Mode::GitStatus
+                    && state.file_prompt == FilePrompt::None
+                {
+                    state.apply_git_refresh(res.groups, res.truncated, res.branch);
+                }
+            }
+        }
+    }
+}
+
+struct ViewRefreshResponse {
+    generation: u64,
+    signature: Option<crate::state::ViewSignature>,
+    payload: Option<ViewRefreshOutput>,
+}
+
+#[derive(Clone)]
+enum ViewRefreshJob {
+    Log {
+        dir: PathBuf,
+    },
+    CombinedDiff {
+        dir: PathBuf,
+        diff_state: ViewDiffState,
+    },
+    File {
+        dir: PathBuf,
+        path: PathBuf,
+        check_git_status: bool,
+    },
+    SingleDiff {
+        dir: PathBuf,
+        path: PathBuf,
+        diff_state: ViewDiffState,
+    },
+}
+
+type ViewRefreshOutput = (
+    String,
+    bool,
+    bool,
+    usize,
+    &'static str,
+    Option<(bool, bool, bool)>,
+);
+
+fn execute_view_refresh_job(job: ViewRefreshJob, cancel: &AtomicBool) -> Option<ViewRefreshOutput> {
+    match job {
+        ViewRefreshJob::Log { dir } => git::log(&dir, Some(cancel)).ok().map(|(c, t)| {
+            let lc = c.lines().count();
+            (c, t, false, lc, "Log updated", None)
+        }),
+        ViewRefreshJob::CombinedDiff { dir, diff_state } => {
+            let reloaded = match diff_state {
+                ViewDiffState::Staged => git::diff_all(&dir, "Staged Changes", Some(cancel)).ok(),
+                ViewDiffState::Unstaged => {
+                    git::diff_all(&dir, "Unstaged Changes", Some(cancel)).ok()
+                }
+                ViewDiffState::Untracked => {
+                    git::section_paths(&dir, "Untracked Files", Some(cancel))
+                        .ok()
+                        .map(|paths| {
+                            let (raw, t) =
+                                git::collect_combined_untracked_diff(&dir, &paths, Some(cancel));
+                            let content = if raw.is_empty() {
+                                "No untracked files in Git for this repository".to_string()
+                            } else {
+                                raw
+                            };
+                            (content, t)
+                        })
+                }
+                ViewDiffState::Normal => None,
+            };
+            reloaded.map(|(c, t)| {
+                let lc = c.lines().count();
+                (c, t, false, lc, "Diff updated", None)
+            })
+        }
+        ViewRefreshJob::File {
+            dir,
+            path,
+            check_git_status,
+        } => {
+            let loaded = viewer::load_file(&path).ok()?;
+            let git_flags =
+                check_git_status.then(|| git::get_file_git_status(&dir, &path, Some(cancel)));
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            Some((
+                loaded.content,
+                loaded.truncated,
+                loaded.is_binary,
+                loaded.line_count,
+                "File updated on disk",
+                git_flags,
+            ))
+        }
+        ViewRefreshJob::SingleDiff {
+            dir,
+            path,
+            diff_state,
+        } => {
+            let (content, truncated) = match diff_state {
+                ViewDiffState::Staged => git::diff_staged(&dir, &path, Some(cancel)),
+                ViewDiffState::Unstaged => git::diff_unstaged(&dir, &path, Some(cancel)),
+                ViewDiffState::Untracked => git::diff_untracked(&dir, &path, Some(cancel)),
+                ViewDiffState::Normal => return None,
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let lc = content.lines().count();
+            Some((content, truncated, false, lc, "Diff updated", None))
+        }
+    }
+}
+
+struct ViewRefreshRunner {
+    tx: mpsc::Sender<ViewRefreshResponse>,
+    rx: mpsc::Receiver<ViewRefreshResponse>,
+    generation: u64,
+    cancel: Option<Arc<AtomicBool>>,
+    in_flight: bool,
+}
+
+impl ViewRefreshRunner {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx,
+            generation: 0,
+            cancel: None,
+            in_flight: false,
+        }
+    }
+
+    fn cancel_pending(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight = false;
+        if let Some(flag) = self.cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        job: ViewRefreshJob,
+        signature: Option<crate::state::ViewSignature>,
+    ) -> bool {
+        if self.in_flight {
+            return false;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(Arc::clone(&cancel));
+        self.in_flight = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let payload = execute_view_refresh_job(job, &cancel);
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(ViewRefreshResponse {
+                    generation,
+                    signature,
+                    payload,
+                });
+            }
+        });
+        true
+    }
+
+    fn poll(&mut self, state: &mut AppState) {
+        while let Ok(resp) = self.rx.try_recv() {
+            if resp.generation == self.generation {
+                self.in_flight = false;
+                self.cancel = None;
+                if let Some((content, truncated, is_binary, line_count, notice, git_flags)) =
+                    resp.payload
+                    && state.mode == Mode::View
+                    && !state.goto_line_active
+                    && state.file_prompt == FilePrompt::None
+                {
+                    // Commit the signature only after the reload succeeds so transient
+                    // failures (e.g. unreadable file during atomic rename) retry automatically.
+                    if let Some(sig) = resp.signature {
+                        state.view_signature = Some(sig);
+                    }
+                    if let Some((has_staged, has_unstaged, is_untracked)) = git_flags {
+                        state.view_has_staged = has_staged;
+                        state.view_has_unstaged = has_unstaged;
+                        state.view_is_untracked = is_untracked;
+                    }
+                    apply_view_reload(state, content, truncated, is_binary, line_count, notice);
+                }
+            }
+        }
+    }
+}
 
 pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) -> io::Result<()> {
     let current_dir = dir.to_path_buf();
     let mut state = AppState::new(current_dir);
     state.refresh()?;
     let mut last_git_refresh = Instant::now();
+    let mut last_view_poll = Instant::now();
+    let mut search_runner = SearchRunner::new();
+    let mut git_runner = GitRefreshRunner::new();
+    let mut view_runner = ViewRefreshRunner::new();
 
     loop {
+        git_runner.poll(&mut state);
         if state.mode == Mode::GitStatus
             && state.file_prompt == FilePrompt::None
-            && last_git_refresh.elapsed() >= GIT_AUTO_REFRESH_INTERVAL
+            && last_git_refresh.elapsed() >= git_runner.interval
         {
             // Keep any existing error message visible so users can read failed commit/stage errors.
-            let _ = state.refresh_git_preserving_selection();
+            git_runner.dispatch(&state.current_path);
             last_git_refresh = Instant::now();
         }
+
+        view_runner.poll(&mut state);
+        poll_view_live_update(&mut state, &mut last_view_poll, &mut view_runner);
+
+        search_runner.poll(&mut state)?;
 
         terminal.draw(|frame| ui::render(frame, &mut state))?;
 
@@ -82,46 +609,10 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 }
                 if state.search_mode != SearchMode::Off {
                     if state.search_query.is_empty() {
+                        search_runner.cancel_pending();
                         state.cancel_search();
                     } else if backspace_at(&mut state.search_query, &mut state.search_cursor) {
-                        match state.search_mode {
-                            SearchMode::FileName => {
-                                if !state.search_query.is_empty() {
-                                    let results = run_file_search(
-                                        &state.search_query,
-                                        &state.current_path,
-                                        state.case_sensitive,
-                                        state.whole_word,
-                                        state.show_hidden,
-                                    );
-                                    state.populate_search_results(results);
-                                } else {
-                                    state.populate_search_results(Vec::new());
-                                }
-                            }
-                            SearchMode::RepoContent => {
-                                if !state.search_query.is_empty() {
-                                    let results = run_content_search(
-                                        &state.search_query,
-                                        &state.current_path,
-                                        state.case_sensitive,
-                                        state.whole_word,
-                                        state.show_hidden,
-                                    );
-                                    state.populate_search_results(results);
-                                } else {
-                                    state.populate_search_results(Vec::new());
-                                }
-                            }
-                            SearchMode::InFile => {
-                                if state.mode == Mode::Edit {
-                                    state.update_editor_search();
-                                } else {
-                                    state.update_infile_search();
-                                }
-                            }
-                            _ => {}
-                        }
+                        search_runner.schedule_or_run(&mut state);
                     }
                 }
             }
@@ -133,6 +624,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     state.goto_line_query.clear();
                     state.goto_line_cursor = 0;
                 } else if state.search_mode != SearchMode::Off {
+                    search_runner.cancel_pending();
                     state.cancel_search();
                 }
             }
@@ -151,17 +643,20 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         exit_edit_mode(&mut state);
                     }
                 } else if state.mode == Mode::View {
+                    view_runner.cancel_pending();
                     state.goto_line_active = false;
                     state.goto_line_query.clear();
                     state.error_message = None;
                     if state.view_from_git {
                         state.mode = Mode::GitStatus;
                         state.view_diff_state = ViewDiffState::Normal;
+                        last_git_refresh = Instant::now();
                     } else {
                         state.mode = Mode::Browse;
                         state.view_diff_state = ViewDiffState::Normal;
                     }
                 } else if state.mode == Mode::GitStatus {
+                    git_runner.cancel_pending();
                     state.error_message = None;
                     state.mode = Mode::Browse;
                 }
@@ -546,44 +1041,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     delete_at(&mut state.goto_line_query, &mut state.goto_line_cursor);
                 } else if state.search_mode != SearchMode::Off {
                     if delete_at(&mut state.search_query, &mut state.search_cursor) {
-                        match state.search_mode {
-                            SearchMode::FileName => {
-                                if !state.search_query.is_empty() {
-                                    let results = run_file_search(
-                                        &state.search_query,
-                                        &state.current_path,
-                                        state.case_sensitive,
-                                        state.whole_word,
-                                        state.show_hidden,
-                                    );
-                                    state.populate_search_results(results);
-                                } else {
-                                    state.populate_search_results(Vec::new());
-                                }
-                            }
-                            SearchMode::RepoContent => {
-                                if !state.search_query.is_empty() {
-                                    let results = run_content_search(
-                                        &state.search_query,
-                                        &state.current_path,
-                                        state.case_sensitive,
-                                        state.whole_word,
-                                        state.show_hidden,
-                                    );
-                                    state.populate_search_results(results);
-                                } else {
-                                    state.populate_search_results(Vec::new());
-                                }
-                            }
-                            SearchMode::InFile => {
-                                if state.mode == Mode::Edit {
-                                    state.update_editor_search();
-                                } else {
-                                    state.update_infile_search();
-                                }
-                            }
-                            _ => {}
-                        }
+                        search_runner.schedule_or_run(&mut state);
                     }
                 } else if let Some(buf) = state.edit_buffer.as_mut()
                     && state.mode == Mode::Edit
@@ -656,27 +1114,11 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     continue;
                 }
                 match state.search_mode {
-                    SearchMode::FileName => {
-                        if let Some(result) = state.search_result_entry().cloned() {
-                            state.cancel_search();
-                            open_entry(&mut state, result.path)?;
-                        }
-                    }
-                    SearchMode::RepoContent => {
-                        if let Some(result) = state.search_result_entry().cloned() {
-                            let query = state.search_query.clone();
-                            let cs = state.case_sensitive;
-                            let ww = state.whole_word;
-                            let target_line = result.line;
-                            state.cancel_search();
-                            open_entry(&mut state, result.path)?;
-                            state.search_mode = SearchMode::InFile;
-                            state.search_query = query;
-                            state.search_cursor = state.search_query.chars().count();
-                            state.case_sensitive = cs;
-                            state.whole_word = ww;
-                            state.update_infile_search();
-                            state.view_pending_line = Some(target_line.saturating_sub(5));
+                    SearchMode::FileName | SearchMode::RepoContent => {
+                        if search_runner.request_open(&mut state)
+                            && let Some(result) = state.search_result_entry().cloned()
+                        {
+                            open_search_result(&mut state, &mut search_runner, result)?;
                         }
                     }
                     SearchMode::InFile => {
@@ -745,53 +1187,28 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     }
                 } else if state.search_mode != SearchMode::Off {
                     insert_char_at(&mut state.search_query, &mut state.search_cursor, c);
-                    match state.search_mode {
-                        SearchMode::FileName => {
-                            let results = run_file_search(
-                                &state.search_query,
-                                &state.current_path,
-                                state.case_sensitive,
-                                state.whole_word,
-                                state.show_hidden,
-                            );
-                            state.populate_search_results(results);
-                        }
-                        SearchMode::RepoContent => {
-                            let results = run_content_search(
-                                &state.search_query,
-                                &state.current_path,
-                                state.case_sensitive,
-                                state.whole_word,
-                                state.show_hidden,
-                            );
-                            state.populate_search_results(results);
-                        }
-                        SearchMode::InFile => {
-                            if state.mode == Mode::Edit {
-                                state.update_editor_search();
-                            } else {
-                                state.update_infile_search();
-                            }
-                        }
-                        _ => {}
-                    }
+                    search_runner.schedule_or_run(&mut state);
                 }
             }
-            Action::ActivateSearch => match state.mode {
-                Mode::Browse => state.enter_file_search(),
-                Mode::View if state.view_diff_state == ViewDiffState::Normal => {
-                    state.enter_infile_search()
+            Action::ActivateSearch => {
+                search_runner.cancel_pending();
+                match state.mode {
+                    Mode::Browse => state.enter_file_search(),
+                    Mode::View if state.view_diff_state == ViewDiffState::Normal => {
+                        state.enter_infile_search()
+                    }
+                    Mode::Edit if state.edit_buffer.as_ref().is_some_and(|b| !b.confirm_exit) => {
+                        state.goto_line_active = false;
+                        state.goto_line_query.clear();
+                        state.goto_line_cursor = 0;
+                        state.enter_infile_search();
+                    }
+                    _ => {}
                 }
-                Mode::Edit if state.edit_buffer.as_ref().is_some_and(|b| !b.confirm_exit) => {
-                    state.goto_line_active = false;
-                    state.goto_line_query.clear();
-                    state.goto_line_cursor = 0;
-                    state.enter_infile_search();
-                }
-                _ => {}
-            },
+            }
             Action::RepoSearch => {
                 if state.mode == Mode::Browse {
+                    search_runner.cancel_pending();
                     state.enter_content_search();
                 }
             }
@@ -848,69 +1265,11 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             }
             Action::ToggleCaseSensitive => {
                 state.toggle_case_sensitive();
-                match state.search_mode {
-                    SearchMode::FileName => {
-                        let results = run_file_search(
-                            &state.search_query,
-                            &state.current_path,
-                            state.case_sensitive,
-                            state.whole_word,
-                            state.show_hidden,
-                        );
-                        state.populate_search_results(results);
-                    }
-                    SearchMode::RepoContent => {
-                        let results = run_content_search(
-                            &state.search_query,
-                            &state.current_path,
-                            state.case_sensitive,
-                            state.whole_word,
-                            state.show_hidden,
-                        );
-                        state.populate_search_results(results);
-                    }
-                    SearchMode::InFile => {
-                        if state.mode == Mode::Edit {
-                            state.update_editor_search();
-                        } else {
-                            state.update_infile_search();
-                        }
-                    }
-                    _ => {}
-                }
+                search_runner.dispatch_now(&mut state);
             }
             Action::ToggleWholeWord => {
                 state.toggle_whole_word();
-                match state.search_mode {
-                    SearchMode::FileName => {
-                        let results = run_file_search(
-                            &state.search_query,
-                            &state.current_path,
-                            state.case_sensitive,
-                            state.whole_word,
-                            state.show_hidden,
-                        );
-                        state.populate_search_results(results);
-                    }
-                    SearchMode::RepoContent => {
-                        let results = run_content_search(
-                            &state.search_query,
-                            &state.current_path,
-                            state.case_sensitive,
-                            state.whole_word,
-                            state.show_hidden,
-                        );
-                        state.populate_search_results(results);
-                    }
-                    SearchMode::InFile => {
-                        if state.mode == Mode::Edit {
-                            state.update_editor_search();
-                        } else {
-                            state.update_infile_search();
-                        }
-                    }
-                    _ => {}
-                }
+                search_runner.dispatch_now(&mut state);
             }
             Action::GitMode => {
                 if state.is_git_repo {
@@ -918,6 +1277,11 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         match state.load_git_entries() {
                             Ok(()) => {
                                 state.mode = Mode::GitStatus;
+                                git_runner.cancel_pending();
+                                git_runner.interval = next_git_refresh_interval(
+                                    Duration::ZERO,
+                                    state.git_status_truncated,
+                                );
                                 last_git_refresh = Instant::now();
                             }
                             Err(e) => {
@@ -929,10 +1293,11 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                             continue;
                         }
                         let (has_staged, has_unstaged, is_untracked) =
-                            get_file_git_status(&state.current_path, &state.view_path);
+                            git::get_file_git_status(&state.current_path, &state.view_path, None);
                         state.view_has_staged = has_staged;
                         state.view_has_unstaged = has_unstaged;
                         state.view_is_untracked = is_untracked;
+                        view_runner.cancel_pending();
 
                         if state.view_from_git {
                             if state.view_diff_state != ViewDiffState::Normal {
@@ -947,6 +1312,8 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                                         state.view_truncated = content.truncated;
                                         state.view_line_count = content.line_count;
                                         state.view_diff_state = ViewDiffState::Normal;
+                                        state.view_update_notice = None;
+                                        state.refresh_view_signature();
                                         state.error_message = None;
                                     }
                                     Err(e) => {
@@ -961,17 +1328,23 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                                     Some("Untracked") => ViewDiffState::Untracked,
                                     _ => ViewDiffState::Unstaged,
                                 };
-                                let diff_content = match target_state {
-                                    ViewDiffState::Staged => {
-                                        get_staged_diff(&state.current_path, &state.view_path)
-                                    }
-                                    ViewDiffState::Unstaged => {
-                                        get_unstaged_diff(&state.current_path, &state.view_path)
-                                    }
-                                    ViewDiffState::Untracked => {
-                                        get_untracked_diff(&state.current_path, &state.view_path)
-                                    }
-                                    ViewDiffState::Normal => String::new(),
+                                let (diff_content, truncated) = match target_state {
+                                    ViewDiffState::Staged => git::diff_staged(
+                                        &state.current_path,
+                                        &state.view_path,
+                                        None,
+                                    ),
+                                    ViewDiffState::Unstaged => git::diff_unstaged(
+                                        &state.current_path,
+                                        &state.view_path,
+                                        None,
+                                    ),
+                                    ViewDiffState::Untracked => git::diff_untracked(
+                                        &state.current_path,
+                                        &state.view_path,
+                                        None,
+                                    ),
+                                    ViewDiffState::Normal => (String::new(), false),
                                 };
                                 state.view_content = diff_content;
                                 state.view_scroll = 0;
@@ -981,7 +1354,9 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                                 state.view_diff_state = target_state;
                                 state.view_line_count = state.view_content.lines().count();
                                 state.view_is_binary = false;
-                                state.view_truncated = false;
+                                state.view_truncated = truncated;
+                                state.view_update_notice = None;
+                                state.refresh_view_signature();
                             }
                         } else {
                             let next_state = match state.view_diff_state {
@@ -1018,6 +1393,8 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                                             state.view_line_count = content.line_count;
                                             state.view_diff_state = ViewDiffState::Normal;
                                             state.view_file_status = None;
+                                            state.view_update_notice = None;
+                                            state.refresh_view_signature();
                                             state.error_message = None;
                                         }
                                         Err(e) => {
@@ -1027,8 +1404,11 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                                     }
                                 }
                                 ViewDiffState::Unstaged => {
-                                    let diff_content =
-                                        get_unstaged_diff(&state.current_path, &state.view_path);
+                                    let (diff_content, truncated) = git::diff_unstaged(
+                                        &state.current_path,
+                                        &state.view_path,
+                                        None,
+                                    );
                                     let label = if has_unstaged {
                                         "Unstaged"
                                     } else {
@@ -1040,29 +1420,41 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                                         ViewDiffState::Unstaged,
                                         false,
                                         Some(label.to_string()),
+                                        truncated,
                                     );
+                                    state.refresh_view_signature();
                                 }
                                 ViewDiffState::Staged => {
-                                    let diff_content =
-                                        get_staged_diff(&state.current_path, &state.view_path);
+                                    let (diff_content, truncated) = git::diff_staged(
+                                        &state.current_path,
+                                        &state.view_path,
+                                        None,
+                                    );
                                     state.enter_view(
                                         state.view_path.clone(),
                                         diff_content,
                                         ViewDiffState::Staged,
                                         false,
                                         Some("Staged".to_string()),
+                                        truncated,
                                     );
+                                    state.refresh_view_signature();
                                 }
                                 ViewDiffState::Untracked => {
-                                    let diff_content =
-                                        get_untracked_diff(&state.current_path, &state.view_path);
+                                    let (diff_content, truncated) = git::diff_untracked(
+                                        &state.current_path,
+                                        &state.view_path,
+                                        None,
+                                    );
                                     state.enter_view(
                                         state.view_path.clone(),
                                         diff_content,
                                         ViewDiffState::Untracked,
                                         false,
                                         Some("Untracked".to_string()),
+                                        truncated,
                                     );
+                                    state.refresh_view_signature();
                                 }
                             }
                         }
@@ -1071,12 +1463,16 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             }
             Action::GitToggleStage => {
                 if state.mode == Mode::GitStatus {
+                    git_runner.cancel_pending();
+                    git_runner.reset_interval();
                     handle_git_toggle_stage(&mut state);
                     last_git_refresh = Instant::now();
                 }
             }
             Action::GitRefresh => {
                 if state.mode == Mode::GitStatus {
+                    git_runner.cancel_pending();
+                    git_runner.reset_interval();
                     match state.refresh_git_preserving_selection() {
                         Ok(()) => state.error_message = None,
                         Err(e) => state.error_message = Some(e.to_string()),
@@ -1113,6 +1509,100 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
     Ok(())
 }
 
+fn apply_view_reload(
+    state: &mut AppState,
+    new_content: String,
+    new_truncated: bool,
+    new_is_binary: bool,
+    new_line_count: usize,
+    notice: &str,
+) -> bool {
+    let changed = state.view_content != new_content
+        || state.view_truncated != new_truncated
+        || state.view_is_binary != new_is_binary;
+    if !changed {
+        return false;
+    }
+    state.view_content = new_content;
+    state.view_truncated = new_truncated;
+    state.view_is_binary = new_is_binary;
+    state.view_line_count = new_line_count;
+    state.view_max_scroll = 0;
+    if state.search_mode == SearchMode::InFile {
+        state.refresh_infile_search_preserving_position();
+    }
+    state.view_update_notice = Some((notice.to_string(), Instant::now() + VIEW_NOTICE_DURATION));
+    true
+}
+
+fn poll_view_live_update(
+    state: &mut AppState,
+    last_poll: &mut Instant,
+    view_runner: &mut ViewRefreshRunner,
+) {
+    if state
+        .view_update_notice
+        .as_ref()
+        .is_some_and(|(_, expires)| Instant::now() >= *expires)
+    {
+        state.view_update_notice = None;
+    }
+
+    if state.mode != Mode::View || state.goto_line_active || state.file_prompt != FilePrompt::None {
+        view_runner.cancel_pending();
+        return;
+    }
+
+    let is_log = state.view_file_status.as_deref() == Some("Log");
+    let is_combined = state
+        .view_file_status
+        .as_deref()
+        .is_some_and(|s| s.ends_with("(All)"));
+
+    if is_log || is_combined {
+        if last_poll.elapsed() < VIEW_COMBINED_POLL_INTERVAL {
+            return;
+        }
+        *last_poll = Instant::now();
+        let job = if is_log {
+            ViewRefreshJob::Log {
+                dir: state.current_path.clone(),
+            }
+        } else {
+            ViewRefreshJob::CombinedDiff {
+                dir: state.current_path.clone(),
+                diff_state: state.view_diff_state,
+            }
+        };
+        view_runner.dispatch(job, None);
+        return;
+    }
+
+    if last_poll.elapsed() < VIEW_POLL_INTERVAL {
+        return;
+    }
+    *last_poll = Instant::now();
+
+    let sig = compute_view_signature(state);
+    if state.view_signature.as_ref() == Some(&sig) {
+        return;
+    }
+
+    let job = match state.view_diff_state {
+        ViewDiffState::Normal => ViewRefreshJob::File {
+            dir: state.current_path.clone(),
+            path: state.view_path.clone(),
+            check_git_status: state.is_git_repo,
+        },
+        diff_state => ViewRefreshJob::SingleDiff {
+            dir: state.current_path.clone(),
+            path: state.view_path.clone(),
+            diff_state,
+        },
+    };
+    view_runner.dispatch(job, Some(sig));
+}
+
 fn open_entry(state: &mut AppState, filepath: PathBuf) -> io::Result<()> {
     if filepath.is_dir() {
         state.enter_directory_path(filepath);
@@ -1121,20 +1611,21 @@ fn open_entry(state: &mut AppState, filepath: PathBuf) -> io::Result<()> {
     match viewer::load_file(&filepath) {
         Ok(content) => {
             let (has_staged, has_unstaged, is_untracked) =
-                get_file_git_status(&state.current_path, &filepath);
+                git::get_file_git_status(&state.current_path, &filepath, None);
             state.enter_view(
                 filepath,
                 content.content,
                 ViewDiffState::Normal,
                 false,
                 None,
+                content.truncated,
             );
             state.view_is_binary = content.is_binary;
-            state.view_truncated = content.truncated;
             state.view_line_count = content.line_count;
             state.view_has_staged = has_staged;
             state.view_has_unstaged = has_unstaged;
             state.view_is_untracked = is_untracked;
+            state.refresh_view_signature();
         }
         Err(e) => {
             state.error_message = Some(format!("Cannot read file: {}", e));
@@ -1159,174 +1650,94 @@ fn handle_git_open(state: &mut AppState) -> io::Result<()> {
     if state.git_entries.is_empty() {
         return Ok(());
     }
-    let entry = &state.git_entries[state.git_selected];
+    let entry = state.git_entries[state.git_selected].clone();
     if entry.is_header {
-        let mut args: Vec<&str> = Vec::new();
-        match entry.display_path.as_str() {
-            "Staged Changes" => {
-                args.extend(&["diff", "--cached", "--color=never"]);
-            }
-            "Unstaged Changes" => {
-                args.extend(&["diff", "--color=never"]);
-            }
-            "Untracked Files" => {
-                let mut diff_str = String::new();
-                for git_ent in &state.git_entries {
-                    if git_ent.category == crate::state::GitCategory::Untracked
-                        && !git_ent.is_header
-                    {
-                        let out = Command::new("git")
-                            .args(["diff", "--no-index", "--color=never", "/dev/null"])
-                            .arg(&git_ent.path)
-                            .current_dir(&state.current_path)
-                            .output();
-                        if let Ok(out) = out {
-                            diff_str.push_str(&String::from_utf8_lossy(&out.stdout));
-                            diff_str.push('\n');
-                        }
-                    }
-                }
-                state.enter_view(
-                    state.root_path.clone(),
-                    diff_str,
-                    ViewDiffState::Untracked,
-                    true,
-                    Some("Untracked (All)".to_string()),
-                );
-                return Ok(());
-            }
-            _ => return Ok(()),
-        }
-
-        let output = Command::new("git")
-            .args(&args)
-            .current_dir(&state.current_path)
-            .output();
-
-        match output {
-            Ok(out) => {
-                if out.status.code().is_some_and(|c| c > 1) {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    state.error_message = Some(format!("git diff failed: {}", stderr));
+        let section = entry.display_path.as_str();
+        let (content, truncated, diff_state, file_status) = match section {
+            "Staged Changes" => match git::diff_all(&state.current_path, section, None) {
+                Ok((c, t)) => (c, t, ViewDiffState::Staged, "Staged (All)"),
+                Err(e) => {
+                    state.error_message = Some(e);
                     return Ok(());
                 }
-                let raw_diff = String::from_utf8_lossy(&out.stdout).to_string();
-                let content = if raw_diff.is_empty() {
-                    match entry.display_path.as_str() {
-                        "Staged Changes" => {
-                            "No staged changes in Git for this repository".to_string()
-                        }
-                        "Unstaged Changes" => {
-                            "No unstaged changes in Git for this repository".to_string()
-                        }
-                        _ => "No changes in Git".to_string(),
+            },
+            "Unstaged Changes" => match git::diff_all(&state.current_path, section, None) {
+                Ok((c, t)) => (c, t, ViewDiffState::Unstaged, "Unstaged (All)"),
+                Err(e) => {
+                    state.error_message = Some(e);
+                    return Ok(());
+                }
+            },
+            "Untracked Files" => {
+                let paths = match state.git_paths_for_section("Untracked Files") {
+                    Ok(p) => p,
+                    Err(e) => {
+                        state.error_message = Some(e.to_string());
+                        return Ok(());
                     }
+                };
+                let (raw_diff, truncated) =
+                    git::collect_combined_untracked_diff(&state.current_path, &paths, None);
+                let content = if raw_diff.is_empty() {
+                    "No untracked files in Git for this repository".to_string()
                 } else {
                     raw_diff
                 };
-                let diff_state = match entry.display_path.as_str() {
-                    "Staged Changes" => ViewDiffState::Staged,
-                    "Unstaged Changes" => ViewDiffState::Unstaged,
-                    _ => ViewDiffState::Normal,
-                };
-                let file_status = match entry.display_path.as_str() {
-                    "Staged Changes" => "Staged (All)",
-                    "Unstaged Changes" => "Unstaged (All)",
-                    _ => "",
-                };
-                state.enter_view(
-                    state.root_path.clone(),
+                (
                     content,
-                    diff_state,
-                    true,
-                    Some(file_status.to_string()),
-                );
+                    truncated,
+                    ViewDiffState::Untracked,
+                    "Untracked (All)",
+                )
             }
-            Err(e) => {
-                state.error_message = Some(format!("Failed to run git diff: {}", e));
-            }
-        }
+            _ => return Ok(()),
+        };
+        state.enter_view(
+            state.root_path.clone(),
+            content,
+            diff_state,
+            true,
+            Some(file_status.to_string()),
+            truncated,
+        );
         return Ok(());
     }
 
     let path = &entry.path;
-    let args: &[&str] = match entry.category {
-        crate::state::GitCategory::Staged => &["diff", "--cached", "--color=never", "--"],
-        crate::state::GitCategory::Unstaged => &["diff", "--color=never", "--"],
+    if entry.category == crate::state::GitCategory::Untracked && path.is_dir() {
+        state.error_message = Some("Cannot diff an untracked directory directly".to_string());
+        return Ok(());
+    }
+    let (diff_str, truncated, diff_state, file_status) = match entry.category {
+        crate::state::GitCategory::Staged => {
+            let (c, t) = git::diff_staged(&state.current_path, path, None);
+            (c, t, ViewDiffState::Staged, "Staged")
+        }
+        crate::state::GitCategory::Unstaged => {
+            let (c, t) = git::diff_unstaged(&state.current_path, path, None);
+            (c, t, ViewDiffState::Unstaged, "Unstaged")
+        }
         crate::state::GitCategory::Untracked => {
-            &["diff", "--no-index", "--color=never", "/dev/null"]
+            let (c, t) = git::diff_untracked(&state.current_path, path, None);
+            (c, t, ViewDiffState::Untracked, "Untracked")
         }
         _ => return Ok(()),
     };
-
-    let output = Command::new("git")
-        .args(args)
-        .arg(path)
-        .current_dir(&state.current_path)
-        .stdin(std::process::Stdio::null())
-        .output();
-
-    match output {
-        Ok(out) => {
-            if out.status.code().is_some_and(|c| c > 1) {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                state.error_message = Some(format!("git diff failed: {}", stderr));
-                return Ok(());
-            }
-            let (has_staged, has_unstaged, is_untracked) =
-                get_file_git_status(&state.current_path, path);
-            let diff_str = String::from_utf8_lossy(&out.stdout).to_string();
-            let diff_state = match entry.category {
-                crate::state::GitCategory::Staged => ViewDiffState::Staged,
-                crate::state::GitCategory::Unstaged => ViewDiffState::Unstaged,
-                crate::state::GitCategory::Untracked => ViewDiffState::Untracked,
-                _ => ViewDiffState::Normal,
-            };
-            let file_status = match entry.category {
-                crate::state::GitCategory::Staged => "Staged",
-                crate::state::GitCategory::Unstaged => "Unstaged",
-                crate::state::GitCategory::Untracked => "Untracked",
-                _ => "",
-            };
-            state.enter_view(
-                path.clone(),
-                diff_str,
-                diff_state,
-                true,
-                Some(file_status.to_string()),
-            );
-            state.view_has_staged = has_staged;
-            state.view_has_unstaged = has_unstaged;
-            state.view_is_untracked = is_untracked;
-        }
-        Err(e) => {
-            state.error_message = Some(format!("Failed to run git diff: {}", e));
-        }
-    }
+    let (has_staged, has_unstaged, is_untracked) =
+        git::get_file_git_status(&state.current_path, path, None);
+    state.enter_view(
+        path.clone(),
+        diff_str,
+        diff_state,
+        true,
+        Some(file_status.to_string()),
+        truncated,
+    );
+    state.view_has_staged = has_staged;
+    state.view_has_unstaged = has_unstaged;
+    state.view_is_untracked = is_untracked;
+    state.refresh_view_signature();
     Ok(())
-}
-
-fn git_commit_message(dir: &Path, message: &str) -> Result<(), String> {
-    match Command::new("git")
-        .args(["commit", "-m", message])
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .output()
-    {
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !stderr.is_empty() {
-                Err(stderr)
-            } else if !stdout.is_empty() {
-                Err(stdout)
-            } else {
-                Err("git commit failed".to_string())
-            }
-        }
-        Err(e) => Err(format!("Failed to run git commit: {}", e)),
-    }
 }
 
 fn is_readonly_git_view(state: &AppState) -> bool {
@@ -1337,110 +1748,21 @@ fn is_readonly_git_view(state: &AppState) -> bool {
 }
 
 fn handle_git_log(state: &mut AppState) {
-    let output = Command::new("git")
-        .args([
-            "log",
-            "-n",
-            "100",
-            "--date=short",
-            "--pretty=format:%h%x09%ad%x09%an%x09%s",
-        ])
-        .current_dir(&state.current_path)
-        .stdin(std::process::Stdio::null())
-        .output();
-
-    match output {
-        Ok(out) if out.status.success() => {
-            let log = String::from_utf8_lossy(&out.stdout).to_string();
-            let content = if log.trim().is_empty() {
-                "No commits yet".to_string()
-            } else {
-                log
-            };
+    match git::log(&state.current_path, None) {
+        Ok((content, truncated)) => {
             state.enter_view(
                 PathBuf::from("git log"),
                 content,
                 ViewDiffState::Normal,
                 true,
                 Some("Log".to_string()),
+                truncated,
             );
         }
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            if stderr.contains("does not have any commits") {
-                state.enter_view(
-                    PathBuf::from("git log"),
-                    "No commits yet".to_string(),
-                    ViewDiffState::Normal,
-                    true,
-                    Some("Log".to_string()),
-                );
-            } else {
-                state.error_message = Some(if stderr.is_empty() {
-                    "git log failed".to_string()
-                } else {
-                    stderr
-                });
-            }
-        }
         Err(e) => {
-            state.error_message = Some(format!("Failed to run git log: {}", e));
+            state.error_message = Some(e);
         }
     }
-}
-
-fn git_has_head(dir: &Path) -> bool {
-    Command::new("git")
-        .args(["rev-parse", "--verify", "HEAD"])
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-fn git_run_paths(dir: &Path, args: &[&str], paths: &[PathBuf]) -> Result<(), String> {
-    let mut cmd = Command::new("git");
-    cmd.args(args)
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null());
-    for p in paths {
-        cmd.arg(p);
-    }
-    match cmd.output() {
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            if err.is_empty() {
-                Err(format!("git {} failed", args.join(" ")))
-            } else {
-                Err(err)
-            }
-        }
-        Err(e) => Err(format!("Failed to run git: {}", e)),
-    }
-}
-
-fn git_stage_paths(dir: &Path, paths: &[PathBuf]) -> Result<(), String> {
-    if paths.is_empty() {
-        return Ok(());
-    }
-    git_run_paths(dir, &["add", "--"], paths)
-}
-
-fn git_unstage_paths(dir: &Path, paths: &[PathBuf]) -> Result<(), String> {
-    if paths.is_empty() {
-        return Ok(());
-    }
-    if !git_has_head(dir) {
-        return git_run_paths(dir, &["rm", "--cached", "-r", "--"], paths);
-    }
-    // Prefer `git restore --staged`; fall back to `git reset HEAD` for older git versions.
-    if git_run_paths(dir, &["restore", "--staged", "--"], paths).is_ok() {
-        return Ok(());
-    }
-    git_run_paths(dir, &["reset", "HEAD", "--"], paths)
 }
 
 fn handle_git_toggle_stage(state: &mut AppState) {
@@ -1459,15 +1781,15 @@ fn handle_git_toggle_stage(state: &mut AppState) {
             }
         };
         match entry.display_path.as_str() {
-            "Staged Changes" => git_unstage_paths(&state.current_path, &paths),
-            "Unstaged Changes" | "Untracked Files" => git_stage_paths(&state.current_path, &paths),
+            "Staged Changes" => git::unstage_paths(&state.current_path, &paths),
+            "Unstaged Changes" | "Untracked Files" => git::stage_paths(&state.current_path, &paths),
             _ => Ok(()),
         }
     } else {
         match entry.category {
-            GitCategory::Staged => git_unstage_paths(&state.current_path, &[entry.path]),
+            GitCategory::Staged => git::unstage_paths(&state.current_path, &[entry.path]),
             GitCategory::Unstaged | GitCategory::Untracked => {
-                git_stage_paths(&state.current_path, &[entry.path])
+                git::stage_paths(&state.current_path, &[entry.path])
             }
             GitCategory::Header => Ok(()),
         }
@@ -1479,92 +1801,6 @@ fn handle_git_toggle_stage(state: &mut AppState) {
             Err(e) => state.error_message = Some(e.to_string()),
         },
         Err(e) => state.error_message = Some(e),
-    }
-}
-
-fn get_file_git_status(current_path: &Path, file_path: &Path) -> (bool, bool, bool) {
-    let output = Command::new("git")
-        .args(["status", "--porcelain", "--"])
-        .arg(file_path)
-        .current_dir(current_path)
-        .stdin(std::process::Stdio::null())
-        .output();
-    if let Ok(out) = output {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        if let Some(line) = stdout.lines().next().filter(|l| l.len() >= 2) {
-            let x = line.chars().next().unwrap_or(' ');
-            let y = line.chars().nth(1).unwrap_or(' ');
-            if x == '?' && y == '?' {
-                return (false, false, true);
-            }
-            let has_staged = x != ' ' && x != '?' && x != '!';
-            let has_unstaged = y != ' ' && y != '?' && y != '!';
-            return (has_staged, has_unstaged, false);
-        }
-    }
-    (false, false, false)
-}
-
-fn get_unstaged_diff(current_path: &Path, file_path: &Path) -> String {
-    let output = Command::new("git")
-        .args(["diff", "--color=never", "--"])
-        .arg(file_path)
-        .current_dir(current_path)
-        .stdin(std::process::Stdio::null())
-        .output();
-
-    match output {
-        Ok(out) => {
-            let diff = String::from_utf8_lossy(&out.stdout).to_string();
-            if diff.is_empty() {
-                "No unstaged changes in Git for this file".to_string()
-            } else {
-                diff
-            }
-        }
-        Err(e) => format!("Failed to run git diff: {}", e),
-    }
-}
-
-fn get_staged_diff(current_path: &Path, file_path: &Path) -> String {
-    let output = Command::new("git")
-        .args(["diff", "--cached", "--color=never", "--"])
-        .arg(file_path)
-        .current_dir(current_path)
-        .stdin(std::process::Stdio::null())
-        .output();
-
-    match output {
-        Ok(out) => {
-            let diff = String::from_utf8_lossy(&out.stdout).to_string();
-            if diff.is_empty() {
-                "No staged changes in Git for this file".to_string()
-            } else {
-                diff
-            }
-        }
-        Err(e) => format!("Failed to run git diff: {}", e),
-    }
-}
-
-fn get_untracked_diff(current_path: &Path, file_path: &Path) -> String {
-    let output = Command::new("git")
-        .args(["diff", "--no-index", "--color=never", "/dev/null"])
-        .arg(file_path)
-        .current_dir(current_path)
-        .stdin(std::process::Stdio::null())
-        .output();
-
-    match output {
-        Ok(out) => {
-            let diff = String::from_utf8_lossy(&out.stdout).to_string();
-            if diff.is_empty() {
-                "No changes in Git for this file".to_string()
-            } else {
-                diff
-            }
-        }
-        Err(e) => format!("Failed to run git diff: {}", e),
     }
 }
 
@@ -1618,7 +1854,9 @@ fn run_file_search(
     case_sensitive: bool,
     whole_word: bool,
     show_hidden: bool,
-) -> Vec<SearchResult> {
+    cancel: Option<&AtomicBool>,
+) -> (Vec<SearchResult>, Option<String>, bool) {
+    let mut spawn_err = None;
     for cmd in ["fd", "fdfind"] {
         let mut args: Vec<String> = vec![
             "--hidden".to_string(),
@@ -1630,21 +1868,21 @@ fn run_file_search(
         }
         args.push("--".to_string());
         args.push(query.to_string());
-        if let Ok(output) = Command::new(cmd)
-            .args(&args)
-            .current_dir(dir)
-            .stdin(std::process::Stdio::null())
-            .output()
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let results =
-                    filter_hidden_results(parse_file_output(&stdout, dir), dir, show_hidden);
-                if whole_word {
-                    let lower_query = query.to_lowercase();
-                    return results
-                        .into_iter()
-                        .filter(|r| {
+        let mut command = Command::new(cmd);
+        command.args(&args).current_dir(dir);
+        match run_command_capped(&mut command, MAX_SEARCH_OUTPUT_BYTES, cancel) {
+            Ok(output) => {
+                if output.cancelled {
+                    return (Vec::new(), None, false);
+                }
+                if output.truncated || output.status.success() {
+                    let complete = drop_partial_last_line(&output.stdout, output.truncated);
+                    let stdout = bytes_to_utf8_capped(complete, output.truncated);
+                    let mut results =
+                        filter_hidden_results(parse_file_output(&stdout, dir), dir, show_hidden);
+                    if whole_word {
+                        let lower_query = query.to_lowercase();
+                        results.retain(|r| {
                             let name = r.content.as_str();
                             let lower_name = if case_sensitive {
                                 name.to_string()
@@ -1657,15 +1895,29 @@ fn run_file_search(
                                 lower_query.clone()
                             };
                             is_whole_word(&lower_name, &search)
-                        })
-                        .collect();
+                        });
+                    }
+                    let truncated = output.truncated || results.len() > MAX_SEARCH_RESULTS;
+                    results.truncate(MAX_SEARCH_RESULTS);
+                    return (results, None, truncated);
                 }
-                return results;
+                let msg = first_stderr_line(
+                    &output.stderr,
+                    &format!("{} failed ({})", cmd, output.status),
+                );
+                return (Vec::new(), Some(msg), false);
             }
-            break;
+            Err(e) => {
+                spawn_err = Some(e);
+            }
         }
     }
-    Vec::new()
+    let err = if spawn_err.is_some_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        "fd/fdfind not found — install fd for file search".to_string()
+    } else {
+        "Failed to run fd/fdfind".to_string()
+    };
+    (Vec::new(), Some(err), false)
 }
 
 fn parse_file_output(output: &str, base_dir: &Path) -> Vec<SearchResult> {
@@ -1689,7 +1941,8 @@ fn run_content_search(
     case_sensitive: bool,
     whole_word: bool,
     show_hidden: bool,
-) -> Vec<SearchResult> {
+    cancel: Option<&AtomicBool>,
+) -> (Vec<SearchResult>, Option<String>, bool) {
     let mut args: Vec<String> = vec![
         "--no-heading".to_string(),
         "-n".to_string(),
@@ -1707,17 +1960,48 @@ fn run_content_search(
     }
     args.push("--".to_string());
     args.push(query.to_string());
-    if let Ok(output) = Command::new("rg")
-        .args(&args)
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .output()
-        && output.status.success()
-    {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return filter_hidden_results(parse_search_output(&stdout, dir), dir, show_hidden);
+    let mut command = Command::new("rg");
+    command.args(&args).current_dir(dir);
+    match run_command_capped(&mut command, MAX_SEARCH_OUTPUT_BYTES, cancel) {
+        Ok(output) => {
+            if output.cancelled {
+                return (Vec::new(), None, false);
+            }
+            if output.truncated {
+                let complete = drop_partial_last_line(&output.stdout, true);
+                let stdout = bytes_to_utf8_capped(complete, true);
+                let mut results =
+                    filter_hidden_results(parse_search_output(&stdout, dir), dir, show_hidden);
+                results.truncate(MAX_SEARCH_RESULTS);
+                return (results, None, true);
+            }
+            match output.status.code() {
+                Some(0) => {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let mut results =
+                        filter_hidden_results(parse_search_output(&stdout, dir), dir, show_hidden);
+                    let truncated = results.len() > MAX_SEARCH_RESULTS;
+                    results.truncate(MAX_SEARCH_RESULTS);
+                    (results, None, truncated)
+                }
+                // rg exits 1 when there are simply no matches.
+                Some(1) => (Vec::new(), None, false),
+                _ => {
+                    let msg = first_stderr_line(
+                        &output.stderr,
+                        &format!("rg failed ({})", output.status),
+                    );
+                    (Vec::new(), Some(msg), false)
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (
+            Vec::new(),
+            Some("rg not found — install ripgrep for text search".to_string()),
+            false,
+        ),
+        Err(e) => (Vec::new(), Some(format!("Failed to run rg: {}", e)), false),
     }
-    Vec::new()
 }
 
 fn parse_search_output(output: &str, base_dir: &Path) -> Vec<SearchResult> {
@@ -1800,7 +2084,7 @@ fn apply_file_prompt(state: &mut AppState) {
                 state.file_prompt = FilePrompt::GitCommit { input, cursor };
                 return;
             }
-            match git_commit_message(&state.current_path, msg) {
+            match git::commit_message(&state.current_path, msg) {
                 Ok(()) => {
                     state.error_message = None;
                     if let Err(e) = state.load_git_entries() {
@@ -1955,21 +2239,27 @@ fn exit_edit_mode(state: &mut AppState) {
                 }
             },
             ViewDiffState::Staged => {
-                state.view_content = get_staged_diff(&state.current_path, &path);
+                let (content, truncated) = git::diff_staged(&state.current_path, &path, None);
+                state.view_content = content;
+                state.view_truncated = truncated;
                 state.view_line_count = state.view_content.lines().count();
                 state.view_max_scroll = 0;
                 state.view_hscroll = 0;
                 state.view_max_hscroll = 0;
             }
             ViewDiffState::Unstaged => {
-                state.view_content = get_unstaged_diff(&state.current_path, &path);
+                let (content, truncated) = git::diff_unstaged(&state.current_path, &path, None);
+                state.view_content = content;
+                state.view_truncated = truncated;
                 state.view_line_count = state.view_content.lines().count();
                 state.view_max_scroll = 0;
                 state.view_hscroll = 0;
                 state.view_max_hscroll = 0;
             }
             ViewDiffState::Untracked => {
-                state.view_content = get_untracked_diff(&state.current_path, &path);
+                let (content, truncated) = git::diff_untracked(&state.current_path, &path, None);
+                state.view_content = content;
+                state.view_truncated = truncated;
                 state.view_line_count = state.view_content.lines().count();
                 state.view_max_scroll = 0;
                 state.view_hscroll = 0;
@@ -1977,10 +2267,11 @@ fn exit_edit_mode(state: &mut AppState) {
             }
         }
         let (has_staged, has_unstaged, is_untracked) =
-            get_file_git_status(&state.current_path, &path);
+            git::get_file_git_status(&state.current_path, &path, None);
         state.view_has_staged = has_staged;
         state.view_has_unstaged = has_unstaged;
         state.view_is_untracked = is_untracked;
+        state.refresh_view_signature();
     }
 
     if let Some(e) = refresh_err {
@@ -2006,10 +2297,12 @@ fn edit_file(
     let result = editor::open_file(&editor, filepath);
 
     enable_raw_mode()?;
+    let mut guard = crate::TerminalGuard::new();
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     *terminal = Terminal::new(backend)?;
+    guard.deactivate();
 
     let refresh_err = state.refresh().err();
 
@@ -2072,9 +2365,153 @@ fn is_whole_word(text: &str, query: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{SearchResult, filter_hidden_results, parse_goto_target};
+    use super::{
+        SearchResult, ViewRefreshRunner, apply_view_reload, filter_hidden_results,
+        parse_goto_target, poll_view_live_update,
+    };
+    use crate::state::{AppState, ViewDiffState};
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn live_view_reload_only_sets_notice_when_content_changes() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("peek_live_view_test_{}", nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "v1\n").unwrap();
+
+        let mut state = AppState::new(dir.clone());
+        state.enter_view(
+            file.clone(),
+            "v1\n".to_string(),
+            ViewDiffState::Normal,
+            false,
+            None,
+            false,
+        );
+        state.refresh_view_signature();
+
+        // Same content should not trigger an update notice.
+        assert!(!apply_view_reload(
+            &mut state,
+            "v1\n".to_string(),
+            false,
+            false,
+            1,
+            "File updated on disk"
+        ));
+        assert!(state.view_update_notice.is_none());
+
+        // Write a different length/content so metadata signature definitely changes.
+        std::fs::write(&file, "v2 updated\n").unwrap();
+        let mut runner = ViewRefreshRunner::new();
+        let mut last_poll = Instant::now() - Duration::from_secs(1);
+        poll_view_live_update(&mut state, &mut last_poll, &mut runner);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.view_content != "v2 updated\n" && Instant::now() < deadline {
+            runner.poll(&mut state);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state.view_content, "v2 updated\n");
+        assert!(
+            state
+                .view_update_notice
+                .as_ref()
+                .is_some_and(|(m, _)| m == "File updated on disk")
+        );
+
+        // If another refresh is already in flight, polling must NOT advance view_signature
+        // so the newer change is retried once the in-flight refresh finishes.
+        std::fs::write(&file, "v3 longer content\n").unwrap();
+        let prev_sig = state.view_signature.clone();
+        runner.in_flight = true;
+        let mut last_poll = Instant::now() - Duration::from_secs(1);
+        poll_view_live_update(&mut state, &mut last_poll, &mut runner);
+        assert_eq!(state.view_signature, prev_sig);
+        runner.in_flight = false;
+        let mut last_poll = Instant::now() - Duration::from_secs(1);
+        poll_view_live_update(&mut state, &mut last_poll, &mut runner);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.view_content != "v3 longer content\n" && Instant::now() < deadline {
+            runner.poll(&mut state);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state.view_content, "v3 longer content\n");
+
+        // If the open file disappears (reload fails), view_signature must NOT advance
+        // so the viewer retries automatically if the file reappears.
+        let sig_before_remove = state.view_signature.clone();
+        std::fs::remove_file(&file).unwrap();
+        let mut last_poll = Instant::now() - Duration::from_secs(1);
+        poll_view_live_update(&mut state, &mut last_poll, &mut runner);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runner.in_flight && Instant::now() < deadline {
+            runner.poll(&mut state);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!runner.in_flight);
+        assert_eq!(state.view_signature, sig_before_remove);
+        assert_eq!(state.view_content, "v3 longer content\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn next_git_refresh_interval_backs_off_for_slow_and_truncated_status() {
+        use super::next_git_refresh_interval;
+        assert_eq!(
+            next_git_refresh_interval(Duration::from_millis(50), false),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            next_git_refresh_interval(Duration::from_secs(1), false),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            next_git_refresh_interval(Duration::from_millis(50), true),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            next_git_refresh_interval(Duration::from_secs(10), true),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn live_view_reload_preserves_infile_search_position() {
+        let mut state = AppState::new(std::env::temp_dir());
+        state.enter_view(
+            PathBuf::from("sample.txt"),
+            "alpha one\nmid\nalpha two\n".to_string(),
+            ViewDiffState::Normal,
+            false,
+            None,
+            false,
+        );
+        state.enter_infile_search();
+        state.search_query = "alpha".to_string();
+        state.update_infile_search();
+        assert_eq!(state.search_matches.len(), 2);
+        state.next_infile_match();
+        assert_eq!(state.search_current_match, 1);
+        state.view_pending_line = None;
+
+        assert!(apply_view_reload(
+            &mut state,
+            "alpha one\nmid edited\nalpha two\nalpha three\n".to_string(),
+            false,
+            false,
+            4,
+            "File updated on disk"
+        ));
+        assert_eq!(state.search_matches.len(), 3);
+        assert_eq!(state.search_current_match, 1);
+        assert_eq!(state.view_pending_line, None);
+    }
 
     #[test]
     fn parse_goto_line_and_col() {

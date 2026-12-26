@@ -3,6 +3,8 @@ mod buffer;
 mod editor;
 mod events;
 mod filesystem;
+mod git;
+mod process;
 mod state;
 mod theme;
 mod ui;
@@ -84,15 +86,44 @@ fn main() -> io::Result<()> {
     run_app(&dir)
 }
 
+pub(crate) fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, crossterm::cursor::Show);
+}
+
+pub(crate) struct TerminalGuard {
+    active: bool,
+}
+
+impl TerminalGuard {
+    pub(crate) fn new() -> Self {
+        Self { active: true }
+    }
+
+    pub(crate) fn deactivate(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if self.active {
+            restore_terminal();
+        }
+    }
+}
+
 fn run_app(dir: &Path) -> io::Result<()> {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        restore_terminal();
         default_hook(info);
     }));
 
     enable_raw_mode()?;
+    let mut guard = TerminalGuard::new();
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
@@ -100,9 +131,13 @@ fn run_app(dir: &Path) -> io::Result<()> {
 
     let res = app::run(&mut terminal, dir);
 
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    guard.deactivate();
+    let cleanup_raw = disable_raw_mode();
+    let cleanup_alt = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let cleanup_cur = terminal.show_cursor();
+    cleanup_raw?;
+    cleanup_alt?;
+    cleanup_cur?;
 
     if let Err(e) = res {
         eprintln!("Error: {}", e);

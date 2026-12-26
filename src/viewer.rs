@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
-const MAX_VIEW_SIZE: usize = 100 * 1024;
+pub(crate) const MAX_VIEW_SIZE: usize = 100 * 1024;
 
 pub struct ViewContent {
     pub content: String,
