@@ -70,14 +70,29 @@ version_ge() {
     [ "$(printf '%s\n%s\n' "$B" "$A" | sort -V | head -n1)" = "$B" ]
 }
 
+get_latest_tag() {
+    RAW=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest") || {
+        log_error "Could not fetch latest release"
+        exit 1
+    }
+
+    TAG=$(printf '%s\n' "$RAW" | tr ',' '\n' | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v?([^"]+)".*/\1/p' | head -n 1)
+
+    case "$TAG" in
+        ''|*[!0-9A-Za-z._-]*)
+            log_error "Could not parse latest release tag"
+            exit 1
+            ;;
+    esac
+
+    echo "$TAG"
+}
+
 get_download_url() {
-    OS="$1"
-    ARCH="$2"
-    SUFFIX="$3"
-
-    TAG=$(curl -sL "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name"' | sed -E 's/.*"v([^"]+)".*/\1/')
-
-    [ -z "$TAG" ] && log_error "Could not fetch latest release" && exit 1
+    TAG="$1"
+    OS="$2"
+    ARCH="$3"
+    SUFFIX="$4"
 
     EXT=".tar.gz"
     [ "$OS" = "windows" ] && EXT=".zip"
@@ -87,13 +102,10 @@ get_download_url() {
 }
 
 get_checksum_url() {
-    OS="$1"
-    ARCH="$2"
-    SUFFIX="$3"
-
-    TAG=$(curl -sL "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name"' | sed -E 's/.*"v([^"]+)".*/\1/')
-
-    [ -z "$TAG" ] && log_error "Could not fetch latest release" && exit 1
+    TAG="$1"
+    OS="$2"
+    ARCH="$3"
+    SUFFIX="$4"
 
     EXT=".tar.gz"
     [ "$OS" = "windows" ] && EXT=".zip"
@@ -118,8 +130,8 @@ verify_checksum() {
         return $?
     fi
 
-    log_warn "No sha256 tool found; skipping checksum verification"
-    return 0
+    log_error "No sha256 tool found (need sha256sum or shasum); refusing unverified install"
+    return 1
 }
 
 install() {
@@ -149,8 +161,9 @@ install() {
     fi
 
     TEMP_DIR=$(mktemp -d)
-    URL=$(get_download_url "$OS" "$ARCH" "$SUFFIX")
-    CHECKSUM_URL=$(get_checksum_url "$OS" "$ARCH" "$SUFFIX")
+    TAG=$(get_latest_tag)
+    URL=$(get_download_url "$TAG" "$OS" "$ARCH" "$SUFFIX")
+    CHECKSUM_URL=$(get_checksum_url "$TAG" "$OS" "$ARCH" "$SUFFIX")
     FILENAME=$(basename "$URL")
     CHECKSUM_FILENAME=$(basename "$CHECKSUM_URL")
     ARCHIVE="${TEMP_DIR}/${FILENAME}"
@@ -161,8 +174,8 @@ install() {
         if [ "$OS" = "linux" ] && [ "$LIBC" = "musl" ]; then
             log_warn "musl artifact not found, falling back to glibc binary..."
             SUFFIX="unknown-linux-gnu"
-            URL=$(get_download_url "$OS" "$ARCH" "$SUFFIX")
-            CHECKSUM_URL=$(get_checksum_url "$OS" "$ARCH" "$SUFFIX")
+            URL=$(get_download_url "$TAG" "$OS" "$ARCH" "$SUFFIX")
+            CHECKSUM_URL=$(get_checksum_url "$TAG" "$OS" "$ARCH" "$SUFFIX")
             FILENAME=$(basename "$URL")
             CHECKSUM_FILENAME=$(basename "$CHECKSUM_URL")
             ARCHIVE="${TEMP_DIR}/${FILENAME}"
