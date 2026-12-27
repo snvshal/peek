@@ -36,7 +36,7 @@ cd peek
 cargo install --path .
 ```
 
-Both install `peek` to `~/.cargo/bin/`. Then run:
+The install script puts `peek` in `~/.local/bin/` (or `/usr/local/bin/` when run as root); `cargo install` puts it in `~/.cargo/bin/`. Then run:
 
 ```
 peek                    # current directory
@@ -86,6 +86,7 @@ peek --version          # show version
 | `Ctrl+S`              | —                          | —                            | Save file                 | —                     |
 | `Ctrl+Z` / `Ctrl+Y`   | —                          | —                            | Undo / Redo               | —                     |
 | `q`                   | Quit                       | — (`Esc` exits)              | (types `q`; `Ctrl+Q` exits w/ prompt) | — (`Esc` exits) |
+| `Ctrl+C`              | Quit                       | Quit                         | Exit (prompts if unsaved); cancels search | Quit       |
 | `f`                   | File name search (live)    | —                            | —                         | —                     |
 | `/` (`Ctrl+F` Edit)   | Text content search (live) | In-file search (live)        | In-editor search (live)   | —                     |
 | `Alt+c`               | Toggle case sensitivity    | Toggle case sensitivity      | —                         | —                     |
@@ -138,19 +139,19 @@ The current branch name is shown in the path bar and git headers.
 
 ```bash
 # Build (debug)
-cargo build
+cargo build --locked
 
 # Build (release)
-cargo build --release
+cargo build --release --locked
 
 # Run clippy lints
-cargo clippy -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 
 # Format code
 cargo fmt
 
 # Run tests
-cargo test
+cargo test --locked
 ```
 
 ## Philosophy

@@ -1,6 +1,6 @@
 use std::fmt;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use unicode_width::UnicodeWidthChar;
@@ -195,7 +195,12 @@ impl TextBuffer {
             .unwrap_or_default();
         let tmp_path = parent.join(format!(".{}.peek.{}.tmp", file_name, std::process::id()));
 
-        if let Err(e) = fs::write(&tmp_path, content) {
+        let write_result = (|| -> io::Result<()> {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()
+        })();
+        if let Err(e) = write_result {
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
         }
@@ -205,6 +210,10 @@ impl TextBuffer {
         if let Err(e) = fs::rename(&tmp_path, &target_path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
+        }
+        #[cfg(unix)]
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
         }
 
         self.saved_revision = self.current_revision;
