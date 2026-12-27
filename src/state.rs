@@ -87,7 +87,7 @@ pub struct SearchResult {
     pub content: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitCategory {
     Header,
     Staged,
@@ -136,6 +136,36 @@ pub(crate) fn compute_view_signature(state: &AppState) -> ViewSignature {
         index,
         head,
     }
+}
+
+pub const PREVIEW_MIN_WIDTH: u16 = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewTarget {
+    File(PathBuf),
+    GitDiff {
+        dir: PathBuf,
+        path: PathBuf,
+        category: GitCategory,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct PreviewState {
+    pub open: bool,
+    pub focused: bool,
+    pub scroll: usize,
+    pub max_scroll: usize,
+    pub hscroll: usize,
+    pub max_hscroll: usize,
+    pub target: Option<PreviewTarget>,
+    pub title: String,
+    pub content: String,
+    pub is_diff: bool,
+    pub is_binary: bool,
+    pub truncated: bool,
+    pub loading: bool,
+    pub error: Option<String>,
 }
 
 pub struct AppState {
@@ -198,6 +228,7 @@ pub struct AppState {
     pub show_hidden: bool,
     pub expanded_dirs: HashSet<PathBuf>,
     pub collapsed_git_sections: HashSet<String>,
+    pub preview: PreviewState,
 }
 
 impl AppState {
@@ -264,6 +295,7 @@ impl AppState {
             show_hidden: false,
             expanded_dirs: HashSet::new(),
             collapsed_git_sections: HashSet::new(),
+            preview: PreviewState::default(),
         }
     }
 
@@ -425,6 +457,56 @@ impl AppState {
             && let Some(pos) = self.entries.iter().position(|e| e.path == parent)
         {
             self.selected_index = pos;
+        }
+    }
+
+    pub fn close_preview(&mut self) {
+        self.preview = PreviewState::default();
+    }
+
+    pub fn invalidate_preview(&mut self) {
+        self.preview.target = None;
+    }
+
+    pub fn preview_scroll_up(&mut self, step: usize) {
+        self.preview.scroll = self.preview.scroll.saturating_sub(step);
+    }
+
+    pub fn preview_scroll_down(&mut self, step: usize) {
+        self.preview.scroll = self
+            .preview
+            .scroll
+            .saturating_add(step)
+            .min(self.preview.max_scroll);
+    }
+
+    pub fn preview_pan_left(&mut self, step: usize) {
+        self.preview.hscroll = self.preview.hscroll.saturating_sub(step);
+    }
+
+    pub fn preview_pan_right(&mut self, step: usize) {
+        self.preview.hscroll = self
+            .preview
+            .hscroll
+            .saturating_add(step)
+            .min(self.preview.max_hscroll);
+    }
+
+    pub fn current_preview_target(&self) -> Option<PreviewTarget> {
+        match self.mode {
+            Mode::Browse if self.search_mode == SearchMode::Off => {
+                let entry = self.selected_entry()?;
+                (!entry.is_dir).then(|| PreviewTarget::File(entry.path.clone()))
+            }
+            Mode::GitStatus => {
+                let entry = self.git_entries.get(self.git_selected)?;
+                (!entry.is_header).then(|| PreviewTarget::GitDiff {
+                    dir: self.current_path.clone(),
+                    path: entry.path.clone(),
+                    category: entry.category,
+                })
+            }
+            _ => None,
         }
     }
 

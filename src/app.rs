@@ -22,8 +22,8 @@ use crate::process::{
     bytes_to_utf8_capped, drop_partial_last_line, first_stderr_line, run_command_capped,
 };
 use crate::state::{
-    AppState, FilePrompt, Mode, SearchMode, SearchResult, ViewDiffState, backspace_at,
-    compute_view_signature, delete_at, insert_char_at,
+    AppState, FilePrompt, GitCategory, Mode, PREVIEW_MIN_WIDTH, PreviewTarget, SearchMode,
+    SearchResult, ViewDiffState, backspace_at, compute_view_signature, delete_at, insert_char_at,
 };
 use crate::ui;
 use crate::viewer;
@@ -46,6 +46,8 @@ fn next_git_refresh_interval(elapsed: Duration, truncated: bool) -> Duration {
 const VIEW_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const VIEW_COMBINED_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const VIEW_NOTICE_DURATION: Duration = Duration::from_secs(3);
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(60);
+const PREVIEW_LEFT_GUARD: Duration = Duration::from_millis(250);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
 const MAX_SEARCH_RESULTS: usize = 500;
 const MAX_SEARCH_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
@@ -542,15 +544,189 @@ impl ViewRefreshRunner {
     }
 }
 
+struct PreviewResponse {
+    generation: u64,
+    content: String,
+    is_diff: bool,
+    is_binary: bool,
+    truncated: bool,
+    error: Option<String>,
+}
+
+struct PreviewRunner {
+    tx: mpsc::Sender<PreviewResponse>,
+    rx: mpsc::Receiver<PreviewResponse>,
+    generation: u64,
+    cancel: Option<Arc<AtomicBool>>,
+    debounce_deadline: Option<Instant>,
+    pending_target: Option<PreviewTarget>,
+}
+
+impl PreviewRunner {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx,
+            generation: 0,
+            cancel: None,
+            debounce_deadline: None,
+            pending_target: None,
+        }
+    }
+
+    fn cancel_pending(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.debounce_deadline = None;
+        self.pending_target = None;
+        if let Some(flag) = self.cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn sync(&mut self, state: &mut AppState, term_width: u16) {
+        if !state.preview.open
+            || term_width < PREVIEW_MIN_WIDTH
+            || !matches!(state.mode, Mode::Browse | Mode::GitStatus)
+            || state.search_mode != SearchMode::Off
+        {
+            state.preview.focused = false;
+            self.cancel_pending();
+            if state.preview.loading {
+                state.preview.target = None;
+                state.preview.loading = false;
+            }
+            return;
+        }
+
+        let desired = state.current_preview_target();
+        if desired != state.preview.target {
+            self.cancel_pending();
+            state.preview.target = desired.clone();
+            state.preview.content.clear();
+            state.preview.error = None;
+            state.preview.truncated = false;
+            state.preview.is_binary = false;
+            state.preview.scroll = 0;
+            state.preview.max_scroll = 0;
+            state.preview.hscroll = 0;
+            state.preview.max_hscroll = 0;
+            match desired {
+                Some(target) => {
+                    state.preview.title = match &target {
+                        PreviewTarget::File(path) | PreviewTarget::GitDiff { path, .. } => path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+                    };
+                    state.preview.is_diff = matches!(target, PreviewTarget::GitDiff { .. });
+                    state.preview.loading = true;
+                    self.pending_target = Some(target);
+                    self.debounce_deadline = Some(Instant::now() + PREVIEW_DEBOUNCE);
+                }
+                None => {
+                    state.preview.focused = false;
+                    state.preview.title.clear();
+                    state.preview.is_diff = false;
+                    state.preview.loading = false;
+                }
+            }
+        }
+    }
+
+    fn dispatch(&mut self, target: PreviewTarget) {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(Arc::clone(&cancel));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let resp = load_preview_target(generation, target, &cancel);
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(resp);
+            }
+        });
+    }
+
+    fn poll(&mut self, state: &mut AppState) {
+        if self.debounce_deadline.is_some_and(|d| Instant::now() >= d) {
+            self.debounce_deadline = None;
+            if let Some(target) = self.pending_target.take() {
+                self.dispatch(target);
+            }
+        }
+        while let Ok(resp) = self.rx.try_recv() {
+            if resp.generation == self.generation && state.preview.open {
+                self.cancel = None;
+                state.preview.content = resp.content;
+                state.preview.is_diff = resp.is_diff;
+                state.preview.is_binary = resp.is_binary;
+                state.preview.truncated = resp.truncated;
+                state.preview.error = resp.error;
+                state.preview.loading = false;
+            }
+        }
+    }
+}
+
+fn load_preview_target(
+    generation: u64,
+    target: PreviewTarget,
+    cancel: &AtomicBool,
+) -> PreviewResponse {
+    match target {
+        PreviewTarget::File(path) => match viewer::load_file(&path) {
+            Ok(loaded) => PreviewResponse {
+                generation,
+                content: loaded.content,
+                is_diff: false,
+                is_binary: loaded.is_binary,
+                truncated: loaded.truncated,
+                error: None,
+            },
+            Err(e) => PreviewResponse {
+                generation,
+                content: String::new(),
+                is_diff: false,
+                is_binary: false,
+                truncated: false,
+                error: Some(format!("Cannot read file: {}", e)),
+            },
+        },
+        PreviewTarget::GitDiff {
+            dir,
+            path,
+            category,
+        } => {
+            let (content, truncated) = match category {
+                GitCategory::Staged => git::diff_staged(&dir, &path, Some(cancel)),
+                GitCategory::Unstaged => git::diff_unstaged(&dir, &path, Some(cancel)),
+                GitCategory::Untracked => git::diff_untracked(&dir, &path, Some(cancel)),
+                GitCategory::Header => (String::new(), false),
+            };
+            PreviewResponse {
+                generation,
+                content,
+                is_diff: true,
+                is_binary: false,
+                truncated,
+                error: None,
+            }
+        }
+    }
+}
+
 pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) -> io::Result<()> {
     let current_dir = dir.to_path_buf();
     let mut state = AppState::new(current_dir);
     state.refresh()?;
     let mut last_git_refresh = Instant::now();
     let mut last_view_poll = Instant::now();
+    let mut last_preview_left: Option<Instant> = None;
     let mut search_runner = SearchRunner::new();
     let mut git_runner = GitRefreshRunner::new();
     let mut view_runner = ViewRefreshRunner::new();
+    let mut preview_runner = PreviewRunner::new();
 
     loop {
         git_runner.poll(&mut state);
@@ -568,6 +744,10 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
 
         search_runner.poll(&mut state)?;
 
+        let term_width = terminal.size()?.width;
+        preview_runner.sync(&mut state, term_width);
+        preview_runner.poll(&mut state);
+
         terminal.draw(|frame| ui::render(frame, &mut state))?;
 
         let action = events::poll_action(
@@ -577,6 +757,10 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             state.goto_line_active,
             state.prompt_mode(),
         )?;
+
+        if !matches!(action, Action::CollapseOrParent | Action::None) {
+            last_preview_left = None;
+        }
 
         match action {
             Action::Quit => {
@@ -656,9 +840,18 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         state.view_diff_state = ViewDiffState::Normal;
                     }
                 } else if state.mode == Mode::GitStatus {
-                    git_runner.cancel_pending();
-                    state.error_message = None;
-                    state.mode = Mode::Browse;
+                    if state.preview.open
+                        && state.preview.focused
+                        && term_width >= PREVIEW_MIN_WIDTH
+                    {
+                        state.preview.focused = false;
+                    } else {
+                        git_runner.cancel_pending();
+                        preview_runner.cancel_pending();
+                        state.close_preview();
+                        state.error_message = None;
+                        state.mode = Mode::Browse;
+                    }
                 }
             }
             Action::ToggleActionMenu => {
@@ -781,30 +974,48 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             }
             Action::FastUp => {
                 state.error_message = None;
-                match state.mode {
-                    Mode::Browse => state.up_by(FAST_SCROLL_STEP),
-                    Mode::View => state.view_scroll_up_by(FAST_SCROLL_STEP),
-                    Mode::GitStatus => state.git_up_by(FAST_SCROLL_STEP),
-                    Mode::Edit => {
-                        if let Some(buf) = state.edit_buffer.as_mut()
-                            && !buf.confirm_exit
-                        {
-                            buf.move_page_up(FAST_SCROLL_STEP + 2);
+                if state.preview.open
+                    && state.preview.focused
+                    && term_width >= PREVIEW_MIN_WIDTH
+                    && matches!(state.mode, Mode::Browse | Mode::GitStatus)
+                    && state.search_mode == SearchMode::Off
+                {
+                    state.preview_scroll_up(FAST_SCROLL_STEP);
+                } else {
+                    match state.mode {
+                        Mode::Browse => state.up_by(FAST_SCROLL_STEP),
+                        Mode::View => state.view_scroll_up_by(FAST_SCROLL_STEP),
+                        Mode::GitStatus => state.git_up_by(FAST_SCROLL_STEP),
+                        Mode::Edit => {
+                            if let Some(buf) = state.edit_buffer.as_mut()
+                                && !buf.confirm_exit
+                            {
+                                buf.move_page_up(FAST_SCROLL_STEP + 2);
+                            }
                         }
                     }
                 }
             }
             Action::FastDown => {
                 state.error_message = None;
-                match state.mode {
-                    Mode::Browse => state.down_by(FAST_SCROLL_STEP),
-                    Mode::View => state.view_scroll_down_by(FAST_SCROLL_STEP),
-                    Mode::GitStatus => state.git_down_by(FAST_SCROLL_STEP),
-                    Mode::Edit => {
-                        if let Some(buf) = state.edit_buffer.as_mut()
-                            && !buf.confirm_exit
-                        {
-                            buf.move_page_down(FAST_SCROLL_STEP + 2);
+                if state.preview.open
+                    && state.preview.focused
+                    && term_width >= PREVIEW_MIN_WIDTH
+                    && matches!(state.mode, Mode::Browse | Mode::GitStatus)
+                    && state.search_mode == SearchMode::Off
+                {
+                    state.preview_scroll_down(FAST_SCROLL_STEP);
+                } else {
+                    match state.mode {
+                        Mode::Browse => state.down_by(FAST_SCROLL_STEP),
+                        Mode::View => state.view_scroll_down_by(FAST_SCROLL_STEP),
+                        Mode::GitStatus => state.git_down_by(FAST_SCROLL_STEP),
+                        Mode::Edit => {
+                            if let Some(buf) = state.edit_buffer.as_mut()
+                                && !buf.confirm_exit
+                            {
+                                buf.move_page_down(FAST_SCROLL_STEP + 2);
+                            }
                         }
                     }
                 }
@@ -822,6 +1033,12 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     state.search_up();
                 } else if state.search_mode == SearchMode::InFile {
                     state.prev_infile_match();
+                } else if state.preview.open
+                    && state.preview.focused
+                    && term_width >= PREVIEW_MIN_WIDTH
+                    && matches!(state.mode, Mode::Browse | Mode::GitStatus)
+                {
+                    state.preview_scroll_up(1);
                 } else {
                     state.error_message = None;
                     match state.mode {
@@ -845,6 +1062,12 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     state.search_down();
                 } else if state.search_mode == SearchMode::InFile {
                     state.next_infile_match();
+                } else if state.preview.open
+                    && state.preview.focused
+                    && term_width >= PREVIEW_MIN_WIDTH
+                    && matches!(state.mode, Mode::Browse | Mode::GitStatus)
+                {
+                    state.preview_scroll_down(1);
                 } else {
                     state.error_message = None;
                     match state.mode {
@@ -920,9 +1143,37 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             }
             Action::ToggleExpand => {
                 if state.mode == Mode::Browse && state.search_mode == SearchMode::Off {
-                    state.toggle_expand_selected();
-                } else if state.mode == Mode::GitStatus {
-                    state.git_toggle_expand_selected();
+                    if let Some(entry) = state.selected_entry() {
+                        if entry.is_dir {
+                            state.toggle_expand_selected();
+                        } else if term_width >= PREVIEW_MIN_WIDTH {
+                            if !state.preview.open {
+                                state.preview.open = true;
+                            } else if !state.preview.focused && state.preview.target.is_some() {
+                                state.preview.focused = true;
+                            } else if state.preview.focused {
+                                state.preview_pan_right(HORIZONTAL_PAN_STEP);
+                            }
+                        } else {
+                            handle_open(&mut state)?;
+                        }
+                    }
+                } else if state.mode == Mode::GitStatus
+                    && let Some(entry) = state.git_entries.get(state.git_selected)
+                {
+                    if entry.is_header {
+                        state.git_toggle_expand_selected();
+                    } else if term_width >= PREVIEW_MIN_WIDTH {
+                        if !state.preview.open {
+                            state.preview.open = true;
+                        } else if !state.preview.focused && state.preview.target.is_some() {
+                            state.preview.focused = true;
+                        } else if state.preview.focused {
+                            state.preview_pan_right(HORIZONTAL_PAN_STEP);
+                        }
+                    } else {
+                        handle_git_open(&mut state)?;
+                    }
                 }
             }
             Action::ToggleSpace => {
@@ -936,10 +1187,37 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 }
             }
             Action::CollapseOrParent => {
-                if state.mode == Mode::Browse && state.search_mode == SearchMode::Off {
-                    state.collapse_or_parent();
-                } else if state.mode == Mode::GitStatus {
-                    state.git_collapse_or_header();
+                if matches!(state.mode, Mode::Browse | Mode::GitStatus)
+                    && state.search_mode == SearchMode::Off
+                {
+                    if state.preview.open {
+                        let now = Instant::now();
+                        let is_held_repeat = last_preview_left
+                            .is_some_and(|t| now.duration_since(t) < PREVIEW_LEFT_GUARD);
+                        if state.preview.focused && term_width >= PREVIEW_MIN_WIDTH {
+                            if state.preview.hscroll > 0 {
+                                state.preview_pan_left(HORIZONTAL_PAN_STEP);
+                                last_preview_left = Some(now);
+                            } else if is_held_repeat {
+                                // Stop cleanly at column 0 while holding Left; require a fresh press to leave.
+                                last_preview_left = Some(now);
+                            } else {
+                                state.preview.focused = false;
+                                last_preview_left = Some(now);
+                            }
+                        } else if is_held_repeat {
+                            // Don't close immediately on a held Left repeat right after leaving preview.
+                            last_preview_left = Some(now);
+                        } else {
+                            preview_runner.cancel_pending();
+                            state.close_preview();
+                            last_preview_left = None;
+                        }
+                    } else if state.mode == Mode::Browse {
+                        state.collapse_or_parent();
+                    } else {
+                        state.git_collapse_or_header();
+                    }
                 }
             }
             Action::Home => {
@@ -1214,7 +1492,14 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             }
             Action::ParentDir => {
                 if state.mode == Mode::Browse && state.search_mode == SearchMode::Off {
-                    state.go_to_parent();
+                    if state.preview.open
+                        && state.preview.focused
+                        && term_width >= PREVIEW_MIN_WIDTH
+                    {
+                        state.preview.focused = false;
+                    } else {
+                        state.go_to_parent();
+                    }
                 }
             }
             Action::Edit => {
@@ -1277,6 +1562,8 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         match state.load_git_entries() {
                             Ok(()) => {
                                 state.mode = Mode::GitStatus;
+                                preview_runner.cancel_pending();
+                                state.close_preview();
                                 git_runner.cancel_pending();
                                 git_runner.interval = next_git_refresh_interval(
                                     Duration::ZERO,
@@ -1466,6 +1753,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     git_runner.cancel_pending();
                     git_runner.reset_interval();
                     handle_git_toggle_stage(&mut state);
+                    state.invalidate_preview();
                     last_git_refresh = Instant::now();
                 }
             }
@@ -1477,6 +1765,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         Ok(()) => state.error_message = None,
                         Err(e) => state.error_message = Some(e.to_string()),
                     }
+                    state.invalidate_preview();
                     last_git_refresh = Instant::now();
                 }
             }
@@ -2277,6 +2566,7 @@ fn exit_edit_mode(state: &mut AppState) {
     if let Some(e) = refresh_err {
         state.error_message = Some(format!("Refresh failed: {}", e));
     }
+    state.invalidate_preview();
 }
 
 fn edit_file(

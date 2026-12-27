@@ -68,8 +68,8 @@ peek --version          # show version
 | `↑`/`↓` `j`/`k`       | Move selection             | Scroll / cycle matches       | Move cursor               | Move selection        |
 | `Ctrl+↑`/`↓` `PgUp`/`PgDn` | Jump 10 rows          | Scroll 10 lines              | Jump page / 10 lines      | Jump 10 rows          |
 | `Enter` `l`           | Open dir / view file       | —                            | Newline (auto-indent)     | Show diff / combined  |
-| `Space` / `→`         | Expand/collapse (Space folds parent on child) | Pan right (when unwrapped) | — | Expand/collapse section (Space folds parent on file) |
-| `←`                   | Collapse / parent folder   | Pan left (when unwrapped)    | Move cursor left          | Collapse / section header |
+| `Space` / `→`         | Expand/collapse dir; `→` on file opens/focuses preview (or full View if narrow) | Pan right (when unwrapped) | — | Expand/collapse section; `→` on file opens/focuses diff preview (or full Diff if narrow) |
+| `←`                   | Pan left / return to list / close preview / collapse / parent | Pan left (when unwrapped) | Move cursor left | Pan left / return to list / close preview / collapse / header |
 | `Esc`                 | Parent dir (remembers child) | Exit viewer / back to git  | Exit (prompts if unsaved) | Exit to browse        |
 | `e`                   | Quick edit file (built-in) | Quick edit at current line   | —                         | —                     |
 | `E`                   | Edit in `$EDITOR` / `edit` | Edit in `$EDITOR` / `edit`   | —                         | —                     |
@@ -99,8 +99,8 @@ peek --version          # show version
 
 ## Search
 
-- **File name search** (`f` in browse): live results via `fd`, respects `.gitignore`.
-- **Repo text search** (`/` in browse): live results via `rg`, respects `.gitignore`.
+- **File name search** (`f` in browse): live results via `fd`, includes non-ignored dotfiles (excludes `.git/`), respects `.gitignore` and Win/macOS `.` OS-hidden toggle.
+- **Repo text search** (`/` in browse): live results via `rg`, includes non-ignored dotfiles (excludes `.git/`), respects `.gitignore` and Win/macOS `.` OS-hidden toggle.
 - **In-file search** (`/` in viewer): live substring match, `↑`/`↓` cycle results, highlighted in yellow.
 - Press `Enter` on a repo text search result to open the file at the matching line with the query pre-filled.
 - While typing a query, press **`Alt+c`** to toggle case sensitivity (`[Aa]`) and **`Alt+w`** to toggle whole-word matching (`[Ww]`). Active toggles shown in yellow in the search header.
@@ -112,6 +112,7 @@ peek --version          # show version
 - Truncates at 100 KB with a dedicated bottom notice bar. Binary files detected and flagged.
 - Continuation lines show blank padding instead of repeating the line number.
 - Press `Ctrl+G` (or `:` in viewer) to jump to a specific line number (or `line[:col]` in Quick Edit).
+- **Side-by-side preview** (Browse & Git status, terminal width ≥ 100 cols): press `→` on a file to open a read-only preview pane (38/62 split), press `→` again to focus it (highlighted `FILE`/`DIFF` badge) for `↑`/`↓`/`PgUp`/`PgDn` and `←`/`→` scrolling. `Esc` (or `←` at column 0) returns to the list; `←` on the list closes it. On narrow terminals, `→` opens full View/Diff directly.
 
 ## Git Integration
 

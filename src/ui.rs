@@ -7,7 +7,9 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::state::{AppState, FilePrompt, GitCategory, Mode, SearchMode, ViewDiffState};
+use crate::state::{
+    AppState, FilePrompt, GitCategory, Mode, PREVIEW_MIN_WIDTH, SearchMode, ViewDiffState,
+};
 use crate::theme;
 
 pub fn render(frame: &mut Frame, state: &mut AppState) {
@@ -252,6 +254,7 @@ fn render_browse_list_screen(frame: &mut Frame, area: Rect, state: &mut AppState
     let is_action_menu = state.file_prompt == FilePrompt::ActionMenu;
     let is_confirm_delete = matches!(state.file_prompt, FilePrompt::ConfirmDelete { .. });
 
+    let show_preview = state.preview.open && area.width >= PREVIEW_MIN_WIDTH;
     let shortcuts: Vec<(&str, &str)> = if is_confirm_delete {
         vec![("y", "Delete"), ("n/Esc", "Cancel")]
     } else if is_action_menu {
@@ -259,8 +262,23 @@ fn render_browse_list_screen(frame: &mut Frame, area: Rect, state: &mut AppState
     } else if is_text_prompt {
         vec![("Enter", "Confirm"), ("Esc", "Cancel")]
     } else {
-        let mut s = vec![("↑↓", "Move"), ("Enter", "Open")];
-        if !at_root {
+        let mut s = if show_preview && state.preview.focused {
+            preview_focused_shortcuts(state)
+        } else {
+            let mut base = vec![("↑↓", "Move"), ("Enter", "Open")];
+            if area.width >= PREVIEW_MIN_WIDTH {
+                if show_preview {
+                    if state.selected_entry().is_some_and(|e| !e.is_dir) {
+                        base.push(("→", "Focus"));
+                    }
+                    base.push(("←", "Close"));
+                } else if state.selected_entry().is_some_and(|e| !e.is_dir) {
+                    base.push(("→", "Preview"));
+                }
+            }
+            base
+        };
+        if !at_root && !(show_preview && state.preview.focused) {
             s.push(("Esc", "Parent"));
         }
         s.push(("a", "Actions"));
@@ -400,8 +418,16 @@ fn render_browse_list_screen(frame: &mut Frame, area: Rect, state: &mut AppState
     let list_area = chunks[cidx];
     cidx += 1;
 
-    state.ensure_visible(list_area.height as usize);
-    render_browse_entries(frame, list_area, state);
+    if show_preview {
+        let panes = Layout::horizontal([Constraint::Percentage(38), Constraint::Percentage(62)])
+            .split(list_area);
+        state.ensure_visible(panes[0].height as usize);
+        render_browse_entries(frame, panes[0], state);
+        render_preview_pane(frame, panes[1], state);
+    } else {
+        state.ensure_visible(list_area.height as usize);
+        render_browse_entries(frame, list_area, state);
+    }
 
     if has_bottom_bar && cidx < chunks.len() {
         let bar_area = chunks[cidx];
@@ -2425,6 +2451,7 @@ fn render_edit(frame: &mut Frame, state: &mut AppState) {
 fn render_git_status(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
     let is_commit_prompt = matches!(state.file_prompt, FilePrompt::GitCommit { .. });
+    let show_preview = state.preview.open && area.width >= PREVIEW_MIN_WIDTH;
     let shortcuts: Vec<(&str, &str)> = if is_commit_prompt {
         vec![("Enter", "Commit"), ("Esc", "Cancel")]
     } else if state.git_entries.is_empty() {
@@ -2442,15 +2469,30 @@ fn render_git_status(frame: &mut Frame, state: &mut AppState) {
             }
             _ => "Collapse",
         };
-        vec![
-            ("↑↓", "Move"),
-            ("Enter", "Diff"),
+        let mut s = if show_preview && state.preview.focused {
+            preview_focused_shortcuts(state)
+        } else {
+            let mut base = vec![("↑↓", "Move"), ("Enter", "Diff")];
+            if area.width >= PREVIEW_MIN_WIDTH {
+                if show_preview {
+                    if selected.is_some_and(|e| !e.is_header) {
+                        base.push(("→", "Focus"));
+                    }
+                    base.push(("←", "Close"));
+                } else if selected.is_some_and(|e| !e.is_header) {
+                    base.push(("→", "Preview"));
+                }
+            }
+            base
+        };
+        s.extend([
             ("s", stage_label),
             ("Space", space_label),
             ("c", "Commit"),
             ("h", "Log"),
             ("g/Esc", "Back"),
-        ]
+        ]);
+        s
     };
 
     let total_files: usize = state
@@ -2564,16 +2606,24 @@ fn render_git_status(frame: &mut Frame, state: &mut AppState) {
         ]);
         frame.render_widget(Paragraph::new(msg), body_area);
     } else {
-        let visible_height = body_area.height as usize;
+        let (left_area, preview_area) = if show_preview {
+            let panes =
+                Layout::horizontal([Constraint::Percentage(38), Constraint::Percentage(62)])
+                    .split(body_area);
+            (panes[0], Some(panes[1]))
+        } else {
+            (body_area, None)
+        };
+        let visible_height = left_area.height as usize;
         state.git_ensure_visible(visible_height);
         let has_scrollbar = state.git_entries.len() > visible_height;
         let content_width =
-            (body_area.width as usize).saturating_sub(if has_scrollbar { 1 } else { 0 });
+            (left_area.width as usize).saturating_sub(if has_scrollbar { 1 } else { 0 });
         let list_area = Rect {
-            x: body_area.x,
-            y: body_area.y,
+            x: left_area.x,
+            y: left_area.y,
             width: content_width as u16,
-            height: body_area.height,
+            height: left_area.height,
         };
 
         let items: Vec<ListItem> = state
@@ -2689,7 +2739,10 @@ fn render_git_status(frame: &mut Frame, state: &mut AppState) {
 
         frame.render_widget(List::new(items), list_area);
         if has_scrollbar {
-            render_scrollbar(frame, body_area, state.git_entries.len(), state.git_scroll);
+            render_scrollbar(frame, left_area, state.git_entries.len(), state.git_scroll);
+        }
+        if let Some(p_area) = preview_area {
+            render_preview_pane(frame, p_area, state);
         }
     }
 
@@ -2715,6 +2768,258 @@ fn render_git_status(frame: &mut Frame, state: &mut AppState) {
             Span::styled(" ".repeat(pad), Style::new().bg(Color::Indexed(236))),
         ]);
         frame.render_widget(Paragraph::new(line), bar_area);
+    }
+}
+
+fn preview_focused_shortcuts(state: &AppState) -> Vec<(&'static str, &'static str)> {
+    if state.preview.hscroll > 0 {
+        vec![("↑↓←→", "Scroll"), ("Esc", "List")]
+    } else if state.preview.max_hscroll > 0 {
+        vec![("↑↓→", "Scroll"), ("←/Esc", "List")]
+    } else {
+        vec![("↑↓", "Scroll"), ("←/Esc", "List")]
+    }
+}
+
+fn expand_tabs_for_preview(line: &str) -> String {
+    if !line.contains('\t') {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut col = 0usize;
+    for ch in line.chars() {
+        if ch == '\t' {
+            let spaces = crate::buffer::TAB_WIDTH - (col % crate::buffer::TAB_WIDTH);
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            col += spaces;
+        } else {
+            out.push(ch);
+            col += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        }
+    }
+    out
+}
+
+fn slice_expanded_line(s: &str, start_col: usize, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let mut col = 0usize;
+    let mut out = String::new();
+    let mut out_w = 0usize;
+    for ch in s.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if col < start_col {
+            col += cw;
+            continue;
+        }
+        if out_w + cw > max_width {
+            break;
+        }
+        out.push(ch);
+        out_w += cw;
+        col += cw;
+    }
+    out
+}
+
+fn render_preview_pane(frame: &mut Frame, area: Rect, state: &mut AppState) {
+    if area.width < 4 || area.height == 0 {
+        return;
+    }
+
+    let focused = state.preview.focused;
+
+    // Left vertical separator column
+    let sep_area = Rect {
+        x: area.x,
+        y: area.y,
+        width: 1,
+        height: area.height,
+    };
+    let sep_lines: Vec<Line> = (0..area.height)
+        .map(|_| Line::from(Span::styled("│", Style::new().fg(theme::BORDER))))
+        .collect();
+    frame.render_widget(Paragraph::new(sep_lines), sep_area);
+
+    let pane = Rect {
+        x: area.x + 1,
+        y: area.y,
+        width: area.width - 1,
+        height: area.height,
+    };
+
+    if pane.height < 3 || pane.width < 2 {
+        return;
+    }
+
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+    ])
+    .split(pane);
+
+    // Header row: [title]  [DIFF/FILE]  [truncated]
+    let badge_text = if state.preview.is_diff {
+        " DIFF "
+    } else if state.preview.target.is_some() {
+        " FILE "
+    } else {
+        ""
+    };
+    let trunc_text = if state.preview.truncated {
+        " 100 KB cap "
+    } else {
+        ""
+    };
+    let right_w = badge_text.width() + trunc_text.width() + 2;
+    let title_budget = (chunks[0].width as usize).saturating_sub(right_w + 2);
+    let display_title = if state.preview.title.is_empty() {
+        "Preview".to_string()
+    } else {
+        theme::truncate_right(&state.preview.title, title_budget)
+    };
+    let title_style = if focused {
+        Style::new()
+            .fg(theme::SELECT_FG)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        theme::accent_style()
+    };
+    let mut header_spans = vec![Span::raw(" "), Span::styled(display_title, title_style)];
+    let used = 1 + header_spans[1].content.width();
+    let gap = (chunks[0].width as usize).saturating_sub(used + right_w);
+    if gap > 0 {
+        header_spans.push(Span::raw(" ".repeat(gap)));
+    }
+    if !trunc_text.is_empty() {
+        header_spans.push(Span::styled(
+            trunc_text,
+            Style::new().fg(theme::BRANCH).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if !badge_text.is_empty() {
+        let badge_style = if focused {
+            theme::mode_badge_style(theme::MATCH_ACTIVE_BG)
+        } else {
+            let color = if state.preview.is_diff {
+                theme::STAGED
+            } else {
+                theme::MUTED
+            };
+            Style::new()
+                .fg(color)
+                .bg(theme::HEADER_BADGE_BG)
+                .add_modifier(Modifier::BOLD)
+        };
+        header_spans.push(Span::styled(badge_text, badge_style));
+        header_spans.push(Span::raw(" "));
+    }
+    frame.render_widget(Paragraph::new(Line::from(header_spans)), chunks[0]);
+    render_divider(frame, chunks[1]);
+
+    let body = chunks[2];
+    let height = body.height as usize;
+
+    let status_msg = if state.preview.target.is_none() {
+        Some(("Select a file to preview", theme::muted_style()))
+    } else if state.preview.loading {
+        Some(("Loading preview…", theme::muted_style()))
+    } else if let Some(err) = state.preview.error.as_deref() {
+        Some((err, theme::error_style()))
+    } else if state.preview.is_binary {
+        Some(("Binary file — cannot preview", theme::muted_style()))
+    } else if state.preview.content.is_empty() {
+        Some(("(empty file)", theme::muted_style()))
+    } else {
+        None
+    };
+
+    if let Some((msg, style)) = status_msg {
+        state.preview.scroll = 0;
+        state.preview.max_scroll = 0;
+        state.preview.hscroll = 0;
+        state.preview.max_hscroll = 0;
+        let text = theme::truncate_right(msg, (body.width as usize).saturating_sub(2));
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![Span::raw(" "), Span::styled(text, style)])),
+            body,
+        );
+        return;
+    }
+
+    let all_lines: Vec<&str> = state.preview.content.lines().collect();
+    let total_lines = all_lines.len();
+    let max_scroll = total_lines.saturating_sub(height);
+    state.preview.max_scroll = max_scroll;
+    state.preview.scroll = state.preview.scroll.min(max_scroll);
+    let scroll = state.preview.scroll;
+
+    let has_scrollbar = total_lines > height;
+    let list_area = Rect {
+        x: body.x,
+        y: body.y,
+        width: body.width.saturating_sub(if has_scrollbar { 1 } else { 0 }),
+        height: body.height,
+    };
+    let content_w = list_area.width as usize;
+
+    let visible: Vec<(&str, String)> = all_lines
+        .into_iter()
+        .skip(scroll)
+        .take(height)
+        .map(|raw| (raw, expand_tabs_for_preview(raw)))
+        .collect();
+    let max_line_w = visible
+        .iter()
+        .map(|(_, exp)| exp.width())
+        .max()
+        .unwrap_or(0);
+
+    if state.preview.is_diff {
+        let text_w = content_w.saturating_sub(1);
+        let max_h = max_line_w.saturating_sub(text_w);
+        state.preview.max_hscroll = max_h;
+        state.preview.hscroll = state.preview.hscroll.min(max_h);
+        let hscroll = state.preview.hscroll;
+        let items: Vec<ListItem> = visible
+            .into_iter()
+            .map(|(raw, expanded)| {
+                let style = theme::diff_line_style(raw);
+                let text = slice_expanded_line(&expanded, hscroll, text_w);
+                ListItem::new(Line::from(vec![Span::raw(" "), Span::styled(text, style)]))
+            })
+            .collect();
+        frame.render_widget(List::new(items), list_area);
+    } else {
+        let num_w = total_lines.max(1).to_string().len().clamp(2, 5);
+        let gutter_w = 1 + num_w + 3; // " {num} │ "
+        let text_w = content_w.saturating_sub(gutter_w);
+        let max_h = max_line_w.saturating_sub(text_w);
+        state.preview.max_hscroll = max_h;
+        state.preview.hscroll = state.preview.hscroll.min(max_h);
+        let hscroll = state.preview.hscroll;
+        let items: Vec<ListItem> = visible
+            .into_iter()
+            .enumerate()
+            .map(|(i, (_, expanded))| {
+                let text = slice_expanded_line(&expanded, hscroll, text_w);
+                let num_str = format!(" {:>w$} ", scroll + i + 1, w = num_w);
+                ListItem::new(Line::from(vec![
+                    Span::styled(num_str, theme::muted_style()),
+                    Span::styled("│ ", Style::new().fg(theme::BORDER)),
+                    Span::styled(text, theme::text_style()),
+                ]))
+            })
+            .collect();
+        frame.render_widget(List::new(items), list_area);
+    }
+
+    if has_scrollbar {
+        render_scrollbar(frame, body, total_lines, scroll);
     }
 }
 
