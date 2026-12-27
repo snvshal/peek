@@ -95,10 +95,10 @@ try {
             "$UserPath;$InstallDir"
         }
         [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
-        if (($env:Path -split ';' | ForEach-Object { $_.Trim().TrimEnd('\') }) -notcontains $NormalizedInstall) {
-            $env:Path = "$env:Path;$InstallDir"
-        }
         Write-Ok "Added $InstallDir to your user PATH (open a new terminal if needed)."
+    }
+    if (($env:Path -split ';' | ForEach-Object { $_.Trim().TrimEnd('\') }) -notcontains $NormalizedInstall) {
+        $env:Path = "$env:Path;$InstallDir"
     }
 
     Write-Host ""
