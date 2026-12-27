@@ -18,8 +18,16 @@ Requires [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) and
 [fd](https://github.com/sharkdp/fd) (`fd`/`fdfind`) for search.
 Navigation and file viewing work without them.
 
+**Linux / macOS (and Git Bash on Windows):**
+
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/snvshal/peek/main/install.sh | sh
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/snvshal/peek/main/install.ps1 | iex
 ```
 
 Or via cargo:
@@ -36,7 +44,7 @@ cd peek
 cargo install --path .
 ```
 
-The install script puts `peek` in `~/.local/bin/` (or `/usr/local/bin/` when run as root); `cargo install` puts it in `~/.cargo/bin/`. Then run:
+`install.sh` puts `peek` in `~/.local/bin/` (or `/usr/local/bin/` when run as root); `install.ps1` puts `peek.exe` in `%LOCALAPPDATA%\Programs\peek\` and adds it to your user `PATH`; `cargo install` puts it in `~/.cargo/bin/`. Then run:
 
 ```
 peek                    # current directory

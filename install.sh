@@ -209,7 +209,10 @@ install() {
         tar -xzf "$ARCHIVE" -C "$EXTRACTED"
     fi
 
-    BINARY="${EXTRACTED}/${BINARY_NAME}"
+    OUT_NAME="$BINARY_NAME"
+    [ "$OS" = "windows" ] && OUT_NAME="${BINARY_NAME}.exe"
+
+    BINARY="${EXTRACTED}/${OUT_NAME}"
     [ ! -f "$BINARY" ] && BINARY=$(find "$EXTRACTED" -type f -name "${BINARY_NAME}*" -executable | head -1)
 
     [ -z "$BINARY" ] || [ ! -f "$BINARY" ] && log_error "Could not find binary in archive" && rm -rf "$TEMP_DIR" && exit 1
@@ -219,8 +222,8 @@ install() {
     if [ "$(id -u)" -ne 0 ]; then
         INSTALL_DIR="${HOME}/.local/bin"
         mkdir -p "$INSTALL_DIR"
-        mv "$BINARY" "${INSTALL_DIR}/${BINARY_NAME}"
-        log_success "Installed to: ${INSTALL_DIR}/${BINARY_NAME}"
+        mv "$BINARY" "${INSTALL_DIR}/${OUT_NAME}"
+        log_success "Installed to: ${INSTALL_DIR}/${OUT_NAME}"
 
         if ! echo "$PATH" | grep -q ".local/bin"; then
             echo ""
@@ -228,8 +231,8 @@ install() {
             echo "  Add to shell profile: ${YELLOW}export PATH=\"\${HOME}/.local/bin:\$PATH\"${NC}"
         fi
     else
-        mv "$BINARY" "/usr/local/bin/${BINARY_NAME}"
-        log_success "Installed to: /usr/local/bin/${BINARY_NAME}"
+        mv "$BINARY" "/usr/local/bin/${OUT_NAME}"
+        log_success "Installed to: /usr/local/bin/${OUT_NAME}"
     fi
 
     rm -rf "$TEMP_DIR"
