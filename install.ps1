@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Stop"
 
 $Repo = "snvshal/peek"
 $Target = "x86_64-pc-windows-msvc"
