@@ -152,8 +152,11 @@ pub(crate) fn first_stderr_line(stderr: &[u8], fallback: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{bytes_to_utf8_capped, drop_partial_last_line, run_command_capped};
+    #[cfg(unix)]
+    use super::run_command_capped;
+    use super::{bytes_to_utf8_capped, drop_partial_last_line};
     use crate::viewer::MAX_VIEW_SIZE;
+    #[cfg(unix)]
     use std::process::Command;
 
     #[test]

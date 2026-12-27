@@ -161,9 +161,10 @@ pub(crate) fn section_paths(
     section: &str,
     cancel: Option<&AtomicBool>,
 ) -> io::Result<Vec<PathBuf>> {
+    let root = repo_root(dir).ok_or_else(|| io::Error::other("Not a git repository"))?;
     let mut cmd = Command::new("git");
     cmd.args(["status", "--porcelain", "-z", "-uall"])
-        .current_dir(dir);
+        .current_dir(&root);
     let output = run_command_capped(&mut cmd, MAX_GIT_STATUS_BYTES, cancel)?;
     if output.cancelled {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
@@ -179,7 +180,7 @@ pub(crate) fn section_paths(
     } else {
         &output.stdout
     };
-    let (staged, unstaged, untracked) = parse_git_status_z(bytes, dir);
+    let (staged, unstaged, untracked) = parse_git_status_z(bytes, &root);
     let items = match section {
         "Staged Changes" => staged,
         "Unstaged Changes" => unstaged,
@@ -260,7 +261,14 @@ pub(crate) fn run_paths(dir: &Path, args: &[&str], paths: &[PathBuf]) -> Result<
     }
     match cmd.output() {
         Ok(out) if out.status.success() => Ok(()),
-        Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if err.is_empty() {
+                Err(format!("git {} failed", args.join(" ")))
+            } else {
+                Err(err)
+            }
+        }
         Err(e) => Err(format!("Failed to run git: {}", e)),
     }
 }
@@ -279,7 +287,7 @@ pub(crate) fn unstage_paths(dir: &Path, paths: &[PathBuf]) -> Result<(), String>
     if paths.is_empty() {
         return Ok(());
     }
-    if !has_head(dir) || paths.iter().any(|p| p.is_dir()) {
+    if !has_head(dir) {
         return run_paths(dir, &["rm", "--cached", "-r", "--"], paths);
     }
     // Prefer `git restore --staged`; fall back to `git reset HEAD` for older git versions.
@@ -603,13 +611,24 @@ RM both -> arrow.txt\0orig.txt\0\
         assert_eq!(untracked.len(), 1);
         assert_eq!(untracked[0].display_path, "sub/inside.txt");
 
+        let canonical = |paths: Vec<PathBuf>| -> Vec<PathBuf> {
+            paths
+                .into_iter()
+                .map(|p| std::fs::canonicalize(p).unwrap())
+                .collect()
+        };
         assert_eq!(
-            section_paths(&dir, "Staged Changes", None).unwrap(),
-            vec![dir.join("new name.txt")]
+            canonical(section_paths(&dir, "Staged Changes", None).unwrap()),
+            vec![std::fs::canonicalize(dir.join("new name.txt")).unwrap()]
         );
         assert_eq!(
-            section_paths(&dir, "Untracked Files", None).unwrap(),
-            vec![dir.join("sub/inside.txt")]
+            canonical(section_paths(&dir, "Untracked Files", None).unwrap()),
+            vec![std::fs::canonicalize(dir.join("sub/inside.txt")).unwrap()]
+        );
+        // Running from a subdirectory must still resolve paths relative to repo root.
+        assert_eq!(
+            canonical(section_paths(&dir.join("sub"), "Untracked Files", None).unwrap()),
+            vec![std::fs::canonicalize(dir.join("sub/inside.txt")).unwrap()]
         );
 
         let _ = std::fs::remove_dir_all(&dir);
