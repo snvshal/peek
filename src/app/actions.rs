@@ -1,5 +1,6 @@
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crossterm::execute;
 use crossterm::terminal::{
@@ -12,7 +13,8 @@ use crate::buffer::TextBuffer;
 use crate::editor;
 use crate::filesystem;
 use crate::git;
-use crate::state::{AppState, FilePrompt, Mode, ViewDiffState};
+use crate::state::{AppState, FilePrompt, Mode, SearchMode, ViewDiffState};
+use crate::theme;
 use crate::viewer;
 
 use super::runners::{ViewRefreshJob, ViewRefreshRunner};
@@ -531,4 +533,83 @@ pub(super) fn edit_file(
     state.browse_git_marks_dir = None;
 
     Ok(())
+}
+
+pub(super) fn handle_copy_path(
+    state: &mut AppState,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) {
+    let target = match state.mode {
+        Mode::Browse if state.search_mode == SearchMode::Off => {
+            state.selected_entry().map(|e| e.path.clone())
+        }
+        Mode::View if !is_readonly_git_view(state) => Some(state.view_path.clone()),
+        Mode::GitStatus => state
+            .git_entries
+            .get(state.git_selected)
+            .filter(|e| !e.is_header)
+            .map(|e| e.path.clone()),
+        _ => None,
+    };
+    let Some(path) = target else {
+        return;
+    };
+    let text = path.to_string_lossy().into_owned();
+    let encoded = base64_encode(text.as_bytes());
+    let seq = format!("\x1b]52;c;{}\x07", encoded);
+    let backend = terminal.backend_mut();
+    match backend
+        .write_all(seq.as_bytes())
+        .and_then(|()| backend.flush())
+    {
+        Ok(()) => {
+            let label = theme::truncate_left(&text, 48);
+            state.error_message = None;
+            state.status_notice = Some((
+                format!("Copied: {}", label),
+                Instant::now() + Duration::from_secs(2),
+            ));
+        }
+        Err(e) => {
+            state.error_message = Some(format!("Copy failed: {}", e));
+        }
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::base64_encode;
+
+    #[test]
+    fn base64_encodes_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
 }

@@ -52,6 +52,7 @@ fn main() -> io::Result<()> {
             println!("  Esc               Parent directory / exit mode");
             println!("  e                 Quick edit file (built-in)");
             println!("  E                 Edit file in $EDITOR / edit");
+            println!("  y                 Copy file path to clipboard (OSC 52)");
             println!("  a / Ctrl+Enter    Action menu for selected entry");
             println!("  n / N             New file (trailing / for dir) / new folder");
             println!("  r / d             Rename / delete (with confirm)");

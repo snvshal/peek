@@ -83,6 +83,7 @@ peek --version          # show version
 | `Esc`                 | Parent dir (remembers child) | Exit viewer / back to git  | Exit (prompts if unsaved) | Exit to browse        |
 | `e`                   | Quick edit file (built-in) | Quick edit at current line   | —                         | —                     |
 | `E`                   | Edit in `$EDITOR` / `edit` | Edit in `$EDITOR` / `edit`   | —                         | —                     |
+| `y`                   | Copy file path (OSC 52)    | Copy file path (OSC 52)      | —                         | Copy file path (OSC 52) |
 | `a` (`Ctrl+Enter`)    | Action menu (bottom strip) | —                            | —                         | —                     |
 | `n` / `N`             | New file / new folder      | —                            | —                         | —                     |
 | `r` / `d`             | Rename / delete (confirm)  | —                            | —                         | —                     |

@@ -141,7 +141,9 @@ pub(super) fn render_git_status(frame: &mut Frame, state: &mut AppState) {
 
     let has_top_bar = is_commit_prompt && inner.height >= 3;
     let min_height_for_bottom = if has_top_bar { 4 } else { 2 };
-    let show_notice_bar = (state.error_message.is_some() || state.git_status_truncated)
+    let show_notice_bar = (state.error_message.is_some()
+        || state.status_notice.is_some()
+        || state.git_status_truncated)
         && inner.height >= min_height_for_bottom;
     let mut constraints = Vec::new();
     if has_top_bar {
@@ -339,6 +341,8 @@ pub(super) fn render_git_status(frame: &mut Frame, state: &mut AppState) {
         let bar_area = chunks[cidx];
         let (text, fg) = if let Some(err) = &state.error_message {
             (format!(" ! {}", err), theme::ERROR)
+        } else if let Some((notice, _)) = &state.status_notice {
+            (format!(" ✓ {}", notice), theme::ACCENT)
         } else {
             (
                 " ⚠ Git status truncated — showing first 4 MB".to_string(),

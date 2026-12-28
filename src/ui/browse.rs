@@ -161,7 +161,8 @@ fn render_browse_list_screen(frame: &mut Frame, area: Rect, state: &mut AppState
     let has_top_bar = is_text_prompt && inner.height >= 3;
     let show_bottom_bar = is_confirm_delete
         || is_action_menu
-        || (state.error_message.is_some() && !state.entries.is_empty());
+        || ((state.error_message.is_some() || state.status_notice.is_some())
+            && !state.entries.is_empty());
     let min_height_for_bottom = if has_top_bar { 4 } else { 2 };
     let has_bottom_bar = show_bottom_bar && inner.height >= min_height_for_bottom;
 
@@ -232,6 +233,8 @@ fn render_browse_list_screen(frame: &mut Frame, area: Rect, state: &mut AppState
                     (msg, theme::ERROR)
                 } else if let Some(err) = &state.error_message {
                     (format!(" ! {}", err), theme::ERROR)
+                } else if let Some((notice, _)) = &state.status_notice {
+                    (format!(" ✓ {}", notice), theme::ACCENT)
                 } else {
                     (String::new(), theme::MUTED)
                 };

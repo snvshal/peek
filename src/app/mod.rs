@@ -17,8 +17,8 @@ use crate::state::{
 use crate::ui;
 
 use actions::{
-    apply_file_prompt, exit_edit_mode, handle_builtin_edit, handle_edit, handle_git_log,
-    handle_git_open, handle_git_toggle_stage, handle_open, handle_view_git_cycle,
+    apply_file_prompt, exit_edit_mode, handle_builtin_edit, handle_copy_path, handle_edit,
+    handle_git_log, handle_git_open, handle_git_toggle_stage, handle_open, handle_view_git_cycle,
     is_readonly_git_view,
 };
 use runners::{
@@ -66,6 +66,14 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
 
         browse_git_runner.poll(&mut state);
         browse_git_runner.sync(&mut state);
+
+        if state
+            .status_notice
+            .as_ref()
+            .is_some_and(|(_, expires)| Instant::now() >= *expires)
+        {
+            state.status_notice = None;
+        }
 
         terminal.draw(|frame| ui::render(frame, &mut state))?;
 
@@ -945,6 +953,11 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                             }
                         }
                     }
+                }
+            }
+            Action::CopyPath => {
+                if state.search_mode == SearchMode::Off {
+                    handle_copy_path(&mut state, terminal);
                 }
             }
             Action::ToggleCaseSensitive => {

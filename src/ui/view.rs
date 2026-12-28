@@ -35,7 +35,7 @@ pub(super) fn render_view(frame: &mut Frame, state: &mut AppState) {
     let show_top_bar = show_goto_bar || show_search_bar;
     let show_trunc_bar = state.view_truncated;
     let show_error_bar = state.error_message.is_some();
-    let show_notice_bar = state.view_update_notice.is_some();
+    let show_notice_bar = state.view_update_notice.is_some() || state.status_notice.is_some();
 
     let inner = if show_top_bar {
         if raw_inner.height >= 8 {
@@ -120,6 +120,8 @@ pub(super) fn render_view(frame: &mut Frame, state: &mut AppState) {
             let bar_area = chunks[idx];
             let (text, fg) = if let Some(err) = &state.error_message {
                 (format!(" ! {}", err), theme::ERROR)
+            } else if let Some((notice, _)) = &state.status_notice {
+                (format!(" ✓ {}", notice), theme::ACCENT)
             } else if let Some((notice, _)) = &state.view_update_notice {
                 (format!(" ↻ {}", notice), theme::ACCENT)
             } else if state.view_diff_state != ViewDiffState::Normal {
