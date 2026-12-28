@@ -242,6 +242,7 @@ pub struct AppState {
     pub git_entries: Vec<GitEntry>,
     pub git_groups_cache: GitStatusGroups,
     pub git_status_truncated: bool,
+    pub git_loading: bool,
     pub git_selected: usize,
     pub git_scroll: usize,
     pub view_diff_state: ViewDiffState,
@@ -312,6 +313,7 @@ impl AppState {
             git_entries: Vec::new(),
             git_groups_cache: (Vec::new(), Vec::new(), Vec::new()),
             git_status_truncated: false,
+            git_loading: false,
             git_selected: 0,
             git_scroll: 0,
             view_diff_state: ViewDiffState::Normal,
@@ -1036,6 +1038,7 @@ impl AppState {
 
         self.git_groups_cache = groups;
         self.git_status_truncated = truncated;
+        self.git_loading = false;
         if let Some(branch) = branch {
             self.git_branch = Some(branch);
         }

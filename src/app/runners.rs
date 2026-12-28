@@ -324,11 +324,13 @@ impl GitRefreshRunner {
                 self.cancel = None;
                 let truncated = resp.payload.as_ref().is_some_and(|res| res.truncated);
                 self.interval = next_git_refresh_interval(resp.elapsed, truncated);
-                if let Some(res) = resp.payload
-                    && state.mode == Mode::GitStatus
-                    && state.file_prompt == FilePrompt::None
-                {
-                    state.apply_git_refresh(res.groups, res.truncated, res.branch);
+                if state.mode == Mode::GitStatus && state.file_prompt == FilePrompt::None {
+                    if let Some(res) = resp.payload {
+                        state.apply_git_refresh(res.groups, res.truncated, res.branch);
+                    } else if state.git_loading {
+                        state.git_loading = false;
+                        state.error_message = Some("Failed to load Git status".to_string());
+                    }
                 }
             }
         }

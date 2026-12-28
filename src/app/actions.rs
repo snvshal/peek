@@ -410,7 +410,7 @@ pub(super) fn handle_builtin_edit(state: &mut AppState) {
     }
 }
 
-pub(super) fn exit_edit_mode(state: &mut AppState) {
+pub(super) fn exit_edit_mode(state: &mut AppState, view_runner: &mut ViewRefreshRunner) {
     state.cancel_search();
     state.goto_line_active = false;
     state.goto_line_query.clear();
@@ -423,53 +423,63 @@ pub(super) fn exit_edit_mode(state: &mut AppState) {
     if return_mode == Mode::View
         && let Some(path) = edited_path
     {
+        view_runner.cancel_pending();
         match state.view_diff_state {
-            ViewDiffState::Normal => match viewer::load_file(&path) {
-                Ok(content) => {
-                    state.view_content = content.content;
-                    state.view_is_binary = content.is_binary;
-                    state.view_truncated = content.truncated;
-                    state.view_line_count = content.line_count;
-                    state.view_max_scroll = 0;
+            ViewDiffState::Normal => {
+                match viewer::load_file(&path) {
+                    Ok(content) => {
+                        state.view_content = content.content;
+                        state.view_is_binary = content.is_binary;
+                        state.view_truncated = content.truncated;
+                        state.view_line_count = content.line_count;
+                        state.view_max_scroll = 0;
+                    }
+                    Err(e) => {
+                        state.error_message = Some(format!("Cannot reload file: {}", e));
+                    }
                 }
-                Err(e) => {
-                    state.error_message = Some(format!("Cannot reload file: {}", e));
+                if state.is_git_repo {
+                    let dir = state.current_path.clone();
+                    view_runner.dispatch(
+                        ViewRefreshJob::File {
+                            dir: dir.clone(),
+                            path: path.clone(),
+                            check_git_status: true,
+                        },
+                        None,
+                        Some((dir, path)),
+                    );
+                } else {
+                    state.refresh_view_signature();
                 }
-            },
-            ViewDiffState::Staged => {
-                let (content, truncated) = git::diff_staged(&state.current_path, &path, None);
-                state.view_content = content;
-                state.view_truncated = truncated;
-                state.view_line_count = state.view_content.lines().count();
-                state.view_max_scroll = 0;
-                state.view_hscroll = 0;
-                state.view_max_hscroll = 0;
             }
-            ViewDiffState::Unstaged => {
-                let (content, truncated) = git::diff_unstaged(&state.current_path, &path, None);
-                state.view_content = content;
-                state.view_truncated = truncated;
-                state.view_line_count = state.view_content.lines().count();
+            diff_state @ (ViewDiffState::Staged
+            | ViewDiffState::Unstaged
+            | ViewDiffState::Untracked) => {
+                let dir = state.current_path.clone();
+                state.view_content = "Loading…".to_string();
+                state.view_line_count = 1;
+                state.view_scroll = 0;
                 state.view_max_scroll = 0;
                 state.view_hscroll = 0;
                 state.view_max_hscroll = 0;
-            }
-            ViewDiffState::Untracked => {
-                let (content, truncated) = git::diff_untracked(&state.current_path, &path, None);
-                state.view_content = content;
-                state.view_truncated = truncated;
-                state.view_line_count = state.view_content.lines().count();
-                state.view_max_scroll = 0;
-                state.view_hscroll = 0;
-                state.view_max_hscroll = 0;
+                state.view_top_logical_line = 0;
+                state.view_pending_line = None;
+                state.view_is_binary = false;
+                state.view_truncated = false;
+                state.view_update_notice = None;
+                state.view_loading = true;
+                view_runner.dispatch(
+                    ViewRefreshJob::SingleDiff {
+                        dir: dir.clone(),
+                        path: path.clone(),
+                        diff_state,
+                    },
+                    None,
+                    Some((dir, path)),
+                );
             }
         }
-        let (has_staged, has_unstaged, is_untracked) =
-            git::get_file_git_status(&state.current_path, &path, None);
-        state.view_has_staged = has_staged;
-        state.view_has_unstaged = has_unstaged;
-        state.view_is_untracked = is_untracked;
-        state.refresh_view_signature();
     }
 
     if let Some(e) = refresh_err {

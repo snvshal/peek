@@ -74,7 +74,9 @@ pub(super) fn render_git_status(frame: &mut Frame, state: &mut AppState) {
         .filter(|e| e.is_header)
         .map(|e| e.count)
         .sum();
-    let count_label = if total_files == 1 {
+    let count_label = if state.git_loading && state.git_entries.is_empty() {
+        "Loading…".to_string()
+    } else if total_files == 1 {
         "1 file".to_string()
     } else {
         format!("{} files", total_files)
@@ -173,10 +175,17 @@ pub(super) fn render_git_status(frame: &mut Frame, state: &mut AppState) {
     cidx += 1;
 
     if state.git_entries.is_empty() {
-        let msg = Line::from(vec![
-            Span::raw("  "),
-            Span::styled("✓ Working tree clean", Style::new().fg(theme::STAGED)),
-        ]);
+        let msg = if state.git_loading {
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled("Loading…", theme::subtle_style()),
+            ])
+        } else {
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled("✓ Working tree clean", Style::new().fg(theme::STAGED)),
+            ])
+        };
         frame.render_widget(Paragraph::new(msg), body_area);
     } else {
         let (left_area, preview_area) = if show_preview {

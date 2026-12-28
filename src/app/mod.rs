@@ -23,7 +23,7 @@ use actions::{
 };
 use runners::{
     BrowseGitRunner, GitRefreshRunner, PreviewRunner, SearchRunner, ViewRefreshRunner,
-    next_git_refresh_interval, open_search_result, poll_view_live_update,
+    open_search_result, poll_view_live_update,
 };
 
 const FAST_SCROLL_STEP: usize = 10;
@@ -139,10 +139,10 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         } else if buf.dirty {
                             buf.confirm_exit = true;
                         } else {
-                            exit_edit_mode(&mut state);
+                            exit_edit_mode(&mut state, &mut view_runner);
                         }
                     } else {
-                        exit_edit_mode(&mut state);
+                        exit_edit_mode(&mut state, &mut view_runner);
                     }
                 } else if state.mode == Mode::View {
                     view_runner.cancel_pending();
@@ -167,6 +167,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         git_runner.cancel_pending();
                         preview_runner.cancel_pending();
                         state.close_preview();
+                        state.git_loading = false;
                         state.error_message = None;
                         state.mode = Mode::Browse;
                         browse_git_runner.mark_dirty();
@@ -780,7 +781,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         }
                     }
                     if should_exit {
-                        exit_edit_mode(&mut state);
+                        exit_edit_mode(&mut state, &mut view_runner);
                     }
                 } else if state.search_mode != SearchMode::Off {
                     insert_char_at(&mut state.search_query, &mut state.search_cursor, c);
@@ -878,22 +879,20 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             Action::GitMode => {
                 if state.is_git_repo {
                     if state.mode == Mode::Browse {
-                        match state.load_git_entries() {
-                            Ok(()) => {
-                                state.mode = Mode::GitStatus;
-                                preview_runner.cancel_pending();
-                                state.close_preview();
-                                git_runner.cancel_pending();
-                                git_runner.interval = next_git_refresh_interval(
-                                    Duration::ZERO,
-                                    state.git_status_truncated,
-                                );
-                                last_git_refresh = Instant::now();
-                            }
-                            Err(e) => {
-                                state.error_message = Some(e.to_string());
-                            }
-                        }
+                        state.mode = Mode::GitStatus;
+                        state.git_entries.clear();
+                        state.git_groups_cache = (Vec::new(), Vec::new(), Vec::new());
+                        state.git_status_truncated = false;
+                        state.git_selected = 0;
+                        state.git_scroll = 0;
+                        state.git_loading = true;
+                        state.error_message = None;
+                        preview_runner.cancel_pending();
+                        state.close_preview();
+                        git_runner.cancel_pending();
+                        git_runner.reset_interval();
+                        git_runner.dispatch(&state.current_path);
+                        last_git_refresh = Instant::now();
                     } else if state.mode == Mode::View {
                         handle_view_git_cycle(&mut state, &mut view_runner);
                     }
@@ -1307,6 +1306,79 @@ mod tests {
         assert_eq!(state.view_diff_state, ViewDiffState::Staged);
         wait_loaded(&mut state, &mut runner);
         assert!(state.view_content.contains("+staged"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_edit_mode_reloads_diff_async_and_git_runner_clears_loading() {
+        use super::actions::exit_edit_mode;
+        use super::runners::GitRefreshRunner;
+        use crate::buffer::TextBuffer;
+        use crate::state::Mode;
+        use std::process::Command;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("peek_async_edit_git_test_{}", nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git_ok = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .expect("git command failed to spawn");
+            assert!(status.success(), "git {:?} failed", args);
+        };
+        git_ok(&["init"]);
+        git_ok(&["config", "user.email", "test@example.com"]);
+        git_ok(&["config", "user.name", "Test"]);
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "before\n").unwrap();
+        git_ok(&["add", "note.txt"]);
+        git_ok(&["commit", "-m", "init"]);
+
+        // 1. Async initial Git status load via GitRefreshRunner.
+        std::fs::write(&file, "after\n").unwrap();
+        let mut state = AppState::new(dir.clone());
+        state.mode = Mode::GitStatus;
+        state.git_loading = true;
+        let mut git_runner = GitRefreshRunner::new();
+        git_runner.dispatch(&dir);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.git_loading && Instant::now() < deadline {
+            git_runner.poll(&mut state);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!state.git_loading);
+        assert!(!state.git_entries.is_empty());
+
+        // 2. Exiting Quick Edit from an unstaged diff view reloads the diff asynchronously.
+        state.enter_view(
+            file.clone(),
+            "old diff\n".to_string(),
+            ViewDiffState::Unstaged,
+            true,
+            Some("Unstaged".to_string()),
+            false,
+        );
+        state.edit_return_mode = Mode::View;
+        state.edit_buffer = Some(TextBuffer::from_file(&file).unwrap());
+        state.mode = Mode::Edit;
+        let mut view_runner = ViewRefreshRunner::new();
+        exit_edit_mode(&mut state, &mut view_runner);
+        assert_eq!(state.mode, Mode::View);
+        assert!(state.view_loading);
+        assert_eq!(state.view_content, "Loading…");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.view_loading && Instant::now() < deadline {
+            view_runner.poll(&mut state);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!state.view_loading);
+        assert!(state.view_content.contains("+after"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
