@@ -1,0 +1,482 @@
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+
+use crate::buffer::TextBuffer;
+use crate::editor;
+use crate::filesystem;
+use crate::git;
+use crate::state::{AppState, FilePrompt, Mode, ViewDiffState};
+use crate::viewer;
+
+pub(super) fn open_entry(state: &mut AppState, filepath: PathBuf) -> io::Result<()> {
+    if filepath.is_dir() {
+        state.enter_directory_path(filepath);
+        return Ok(());
+    }
+    match viewer::load_file(&filepath) {
+        Ok(content) => {
+            let (has_staged, has_unstaged, is_untracked) =
+                git::get_file_git_status(&state.current_path, &filepath, None);
+            state.enter_view(
+                filepath,
+                content.content,
+                ViewDiffState::Normal,
+                false,
+                None,
+                content.truncated,
+            );
+            state.view_is_binary = content.is_binary;
+            state.view_line_count = content.line_count;
+            state.view_has_staged = has_staged;
+            state.view_has_unstaged = has_unstaged;
+            state.view_is_untracked = is_untracked;
+            state.refresh_view_signature();
+        }
+        Err(e) => {
+            state.error_message = Some(format!("Cannot read file: {}", e));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn handle_open(state: &mut AppState) -> io::Result<()> {
+    let Some(entry) = state.selected_entry().cloned() else {
+        return Ok(());
+    };
+    if entry.is_dir {
+        state.enter_directory_path(entry.path);
+    } else {
+        open_entry(state, entry.path)?;
+    }
+    Ok(())
+}
+
+pub(super) fn handle_git_open(state: &mut AppState) -> io::Result<()> {
+    if state.git_entries.is_empty() {
+        return Ok(());
+    }
+    let entry = state.git_entries[state.git_selected].clone();
+    if entry.is_header {
+        let section = entry.display_path.as_str();
+        let (content, truncated, diff_state, file_status) = match section {
+            "Staged Changes" => match git::diff_all(&state.current_path, section, None) {
+                Ok((c, t)) => (c, t, ViewDiffState::Staged, "Staged (All)"),
+                Err(e) => {
+                    state.error_message = Some(e);
+                    return Ok(());
+                }
+            },
+            "Unstaged Changes" => match git::diff_all(&state.current_path, section, None) {
+                Ok((c, t)) => (c, t, ViewDiffState::Unstaged, "Unstaged (All)"),
+                Err(e) => {
+                    state.error_message = Some(e);
+                    return Ok(());
+                }
+            },
+            "Untracked Files" => {
+                let paths = match state.git_paths_for_section("Untracked Files") {
+                    Ok(p) => p,
+                    Err(e) => {
+                        state.error_message = Some(e.to_string());
+                        return Ok(());
+                    }
+                };
+                let (raw_diff, truncated) =
+                    git::collect_combined_untracked_diff(&state.current_path, &paths, None);
+                let content = if raw_diff.is_empty() {
+                    "No untracked files in Git for this repository".to_string()
+                } else {
+                    raw_diff
+                };
+                (
+                    content,
+                    truncated,
+                    ViewDiffState::Untracked,
+                    "Untracked (All)",
+                )
+            }
+            _ => return Ok(()),
+        };
+        state.enter_view(
+            state.root_path.clone(),
+            content,
+            diff_state,
+            true,
+            Some(file_status.to_string()),
+            truncated,
+        );
+        return Ok(());
+    }
+
+    let path = &entry.path;
+    if entry.category == crate::state::GitCategory::Untracked && path.is_dir() {
+        state.error_message = Some("Cannot diff an untracked directory directly".to_string());
+        return Ok(());
+    }
+    let (diff_str, truncated, diff_state, file_status) = match entry.category {
+        crate::state::GitCategory::Staged => {
+            let (c, t) = git::diff_staged(&state.current_path, path, None);
+            (c, t, ViewDiffState::Staged, "Staged")
+        }
+        crate::state::GitCategory::Unstaged => {
+            let (c, t) = git::diff_unstaged(&state.current_path, path, None);
+            (c, t, ViewDiffState::Unstaged, "Unstaged")
+        }
+        crate::state::GitCategory::Untracked => {
+            let (c, t) = git::diff_untracked(&state.current_path, path, None);
+            (c, t, ViewDiffState::Untracked, "Untracked")
+        }
+        _ => return Ok(()),
+    };
+    let (has_staged, has_unstaged, is_untracked) =
+        git::get_file_git_status(&state.current_path, path, None);
+    state.enter_view(
+        path.clone(),
+        diff_str,
+        diff_state,
+        true,
+        Some(file_status.to_string()),
+        truncated,
+    );
+    state.view_has_staged = has_staged;
+    state.view_has_unstaged = has_unstaged;
+    state.view_is_untracked = is_untracked;
+    state.refresh_view_signature();
+    Ok(())
+}
+
+pub(super) fn is_readonly_git_view(state: &AppState) -> bool {
+    state
+        .view_file_status
+        .as_deref()
+        .is_some_and(|s| s.ends_with("(All)") || s == "Log")
+}
+
+pub(super) fn handle_git_log(state: &mut AppState) {
+    match git::log(&state.current_path, None) {
+        Ok((content, truncated)) => {
+            state.enter_view(
+                PathBuf::from("git log"),
+                content,
+                ViewDiffState::Normal,
+                true,
+                Some("Log".to_string()),
+                truncated,
+            );
+        }
+        Err(e) => {
+            state.error_message = Some(e);
+        }
+    }
+}
+
+pub(super) fn handle_git_toggle_stage(state: &mut AppState) {
+    use crate::state::GitCategory;
+
+    let Some(entry) = state.git_entries.get(state.git_selected).cloned() else {
+        return;
+    };
+
+    let res = if entry.is_header {
+        let paths = match state.git_paths_for_section(&entry.display_path) {
+            Ok(p) => p,
+            Err(e) => {
+                state.error_message = Some(e.to_string());
+                return;
+            }
+        };
+        match entry.display_path.as_str() {
+            "Staged Changes" => git::unstage_paths(&state.current_path, &paths),
+            "Unstaged Changes" | "Untracked Files" => git::stage_paths(&state.current_path, &paths),
+            _ => Ok(()),
+        }
+    } else {
+        match entry.category {
+            GitCategory::Staged => git::unstage_paths(&state.current_path, &[entry.path]),
+            GitCategory::Unstaged | GitCategory::Untracked => {
+                git::stage_paths(&state.current_path, &[entry.path])
+            }
+            GitCategory::Header => Ok(()),
+        }
+    };
+
+    match res {
+        Ok(()) => match state.refresh_git_preserving_selection() {
+            Ok(()) => state.error_message = None,
+            Err(e) => state.error_message = Some(e.to_string()),
+        },
+        Err(e) => state.error_message = Some(e),
+    }
+}
+
+pub(super) fn handle_edit(
+    state: &mut AppState,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> io::Result<()> {
+    let filepath = match state.mode {
+        Mode::View => state.view_path.clone(),
+        Mode::Browse => {
+            let Some(entry) = state.selected_entry().cloned() else {
+                return Ok(());
+            };
+            if entry.is_dir {
+                return Ok(());
+            }
+            entry.path
+        }
+        _ => return Ok(()),
+    };
+
+    edit_file(&filepath, state, terminal)
+}
+
+pub(super) fn apply_file_prompt(state: &mut AppState) {
+    let prompt = std::mem::replace(&mut state.file_prompt, FilePrompt::None);
+    let result: Result<Option<PathBuf>, io::Error> = match prompt {
+        FilePrompt::None | FilePrompt::ActionMenu => return,
+        FilePrompt::GitCommit { input, cursor } => {
+            let msg = input.trim();
+            if msg.is_empty() {
+                state.error_message = Some("Commit message cannot be empty".to_string());
+                state.file_prompt = FilePrompt::GitCommit { input, cursor };
+                return;
+            }
+            match git::commit_message(&state.current_path, msg) {
+                Ok(()) => {
+                    state.error_message = None;
+                    if let Err(e) = state.load_git_entries() {
+                        state.error_message = Some(e.to_string());
+                    }
+                }
+                Err(e) => {
+                    state.error_message = Some(e);
+                    state.file_prompt = FilePrompt::GitCommit { input, cursor };
+                }
+            }
+            return;
+        }
+        FilePrompt::NewFile {
+            base_dir, input, ..
+        } => {
+            let res = filesystem::create_file_or_dir(&base_dir, &input, false);
+            res.map(|top| {
+                if base_dir != state.current_path {
+                    state.expanded_dirs.insert(base_dir.clone());
+                }
+                Some(base_dir.join(top))
+            })
+        }
+        FilePrompt::NewDir {
+            base_dir, input, ..
+        } => {
+            let res = filesystem::create_file_or_dir(&base_dir, &input, true);
+            res.map(|top| {
+                if base_dir != state.current_path {
+                    state.expanded_dirs.insert(base_dir.clone());
+                }
+                Some(base_dir.join(top))
+            })
+        }
+        FilePrompt::Rename {
+            parent_dir,
+            original,
+            input,
+            ..
+        } => {
+            let old_path = parent_dir.join(&original);
+            let res = filesystem::rename_entry(&parent_dir, &original, &input);
+            res.map(|new_name| {
+                let new_path = parent_dir.join(new_name);
+                if state.expanded_dirs.remove(&old_path) {
+                    state.expanded_dirs.insert(new_path.clone());
+                }
+                Some(new_path)
+            })
+        }
+        FilePrompt::ConfirmDelete {
+            parent_dir, name, ..
+        } => {
+            let target = parent_dir.join(&name);
+            filesystem::delete_entry(&parent_dir, &name).map(|()| {
+                state.expanded_dirs.retain(|p| !p.starts_with(&target));
+                None
+            })
+        }
+    };
+
+    match result {
+        Ok(select_path) => {
+            if let Err(e) = state.refresh() {
+                state.error_message = Some(format!("Refresh failed: {}", e));
+                return;
+            }
+            if let Some(target_path) = select_path {
+                if let Some(pos) = state.entries.iter().position(|e| e.path == target_path) {
+                    state.selected_index = pos;
+                } else if !state.show_hidden && target_path.symlink_metadata().is_ok() {
+                    // Reveal hidden entries so a newly created/renamed dotfile or hidden entry is visible and selected.
+                    state.show_hidden = true;
+                    if let Err(e) = state.refresh() {
+                        state.error_message = Some(format!("Refresh failed: {}", e));
+                        return;
+                    }
+                    if let Some(pos) = state.entries.iter().position(|e| e.path == target_path) {
+                        state.selected_index = pos;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            state.error_message = Some(e.to_string());
+        }
+    }
+}
+
+pub(super) fn handle_builtin_edit(state: &mut AppState) {
+    let (filepath, start_line) = match state.mode {
+        Mode::View => {
+            let line = if state.view_diff_state == ViewDiffState::Normal {
+                state.view_top_logical_line
+            } else {
+                0
+            };
+            (state.view_path.clone(), line)
+        }
+        Mode::Browse => {
+            let Some(entry) = state.selected_entry().cloned() else {
+                return;
+            };
+            if entry.is_dir {
+                return;
+            }
+            (entry.path, 0)
+        }
+        _ => return,
+    };
+
+    match TextBuffer::from_file(&filepath) {
+        Ok(mut buf) => {
+            buf.jump_to_line(start_line);
+            state.cancel_search();
+            state.edit_return_mode = state.mode;
+            state.edit_buffer = Some(buf);
+            state.error_message = None;
+            state.mode = Mode::Edit;
+        }
+        Err(e) => {
+            state.error_message = Some(e.to_string());
+        }
+    }
+}
+
+pub(super) fn exit_edit_mode(state: &mut AppState) {
+    state.cancel_search();
+    state.goto_line_active = false;
+    state.goto_line_query.clear();
+    state.goto_line_cursor = 0;
+    let return_mode = state.edit_return_mode;
+    let edited_path = state.edit_buffer.take().map(|b| b.path);
+    state.mode = return_mode;
+    let refresh_err = state.refresh().err();
+
+    if return_mode == Mode::View
+        && let Some(path) = edited_path
+    {
+        match state.view_diff_state {
+            ViewDiffState::Normal => match viewer::load_file(&path) {
+                Ok(content) => {
+                    state.view_content = content.content;
+                    state.view_is_binary = content.is_binary;
+                    state.view_truncated = content.truncated;
+                    state.view_line_count = content.line_count;
+                    state.view_max_scroll = 0;
+                }
+                Err(e) => {
+                    state.error_message = Some(format!("Cannot reload file: {}", e));
+                }
+            },
+            ViewDiffState::Staged => {
+                let (content, truncated) = git::diff_staged(&state.current_path, &path, None);
+                state.view_content = content;
+                state.view_truncated = truncated;
+                state.view_line_count = state.view_content.lines().count();
+                state.view_max_scroll = 0;
+                state.view_hscroll = 0;
+                state.view_max_hscroll = 0;
+            }
+            ViewDiffState::Unstaged => {
+                let (content, truncated) = git::diff_unstaged(&state.current_path, &path, None);
+                state.view_content = content;
+                state.view_truncated = truncated;
+                state.view_line_count = state.view_content.lines().count();
+                state.view_max_scroll = 0;
+                state.view_hscroll = 0;
+                state.view_max_hscroll = 0;
+            }
+            ViewDiffState::Untracked => {
+                let (content, truncated) = git::diff_untracked(&state.current_path, &path, None);
+                state.view_content = content;
+                state.view_truncated = truncated;
+                state.view_line_count = state.view_content.lines().count();
+                state.view_max_scroll = 0;
+                state.view_hscroll = 0;
+                state.view_max_hscroll = 0;
+            }
+        }
+        let (has_staged, has_unstaged, is_untracked) =
+            git::get_file_git_status(&state.current_path, &path, None);
+        state.view_has_staged = has_staged;
+        state.view_has_unstaged = has_unstaged;
+        state.view_is_untracked = is_untracked;
+        state.refresh_view_signature();
+    }
+
+    if let Some(e) = refresh_err {
+        state.error_message = Some(format!("Refresh failed: {}", e));
+    }
+    state.invalidate_preview();
+    state.browse_git_marks_dir = None;
+}
+
+pub(super) fn edit_file(
+    filepath: &Path,
+    state: &mut AppState,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> io::Result<()> {
+    let Some(editor) = editor::get_editor() else {
+        state.error_message =
+            Some("No external editor found — set $EDITOR or install edit/nano".to_string());
+        return Ok(());
+    };
+
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+
+    let result = editor::open_file(&editor, filepath);
+
+    enable_raw_mode()?;
+    let mut guard = crate::TerminalGuard::new();
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    *terminal = Terminal::new(backend)?;
+    guard.deactivate();
+
+    let refresh_err = state.refresh().err();
+
+    if let Err(e) = result {
+        state.error_message = Some(format!("Editor error: {}", e));
+    } else if let Some(e) = refresh_err {
+        state.error_message = Some(format!("Refresh failed: {}", e));
+    }
+
+    Ok(())
+}
