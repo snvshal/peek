@@ -9,6 +9,7 @@ use crate::git;
 use crate::state::{
     AppState, FilePrompt, GitCategory, Mode, PREVIEW_MIN_WIDTH, PreviewTarget, SearchMode,
     SearchResult, ViewDiffState, ViewSignature, compute_preview_signature, compute_view_signature,
+    signature_with_git_meta,
 };
 use crate::viewer;
 
@@ -337,6 +338,7 @@ impl GitRefreshRunner {
 struct ViewRefreshResponse {
     generation: u64,
     signature: Option<crate::state::ViewSignature>,
+    git_meta: Option<git::GitMetaPaths>,
     payload: Option<ViewRefreshOutput>,
 }
 
@@ -475,6 +477,7 @@ impl ViewRefreshRunner {
         &mut self,
         job: ViewRefreshJob,
         signature: Option<crate::state::ViewSignature>,
+        refresh_meta_for: Option<(PathBuf, PathBuf)>,
     ) -> bool {
         if self.in_flight {
             return false;
@@ -486,11 +489,20 @@ impl ViewRefreshRunner {
         self.in_flight = true;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
+            let (git_meta, signature) = match refresh_meta_for {
+                Some((dir, file_path)) => {
+                    let meta = git::metadata_paths(&dir);
+                    let sig = signature_with_git_meta(&file_path, meta.as_ref());
+                    (meta, Some(sig))
+                }
+                None => (None, signature),
+            };
             let payload = execute_view_refresh_job(job, &cancel);
             if !cancel.load(Ordering::Relaxed) {
                 let _ = tx.send(ViewRefreshResponse {
                     generation,
                     signature,
+                    git_meta,
                     payload,
                 });
             }
@@ -509,8 +521,11 @@ impl ViewRefreshRunner {
                     && !state.goto_line_active
                     && state.file_prompt == FilePrompt::None
                 {
-                    // Commit the signature only after the reload succeeds so transient
+                    // Commit the signature/meta only after the reload succeeds so transient
                     // failures (e.g. unreadable file during atomic rename) retry automatically.
+                    if let Some(meta) = resp.git_meta {
+                        state.view_git_meta = Some(meta);
+                    }
                     if let Some(sig) = resp.signature {
                         state.view_signature = Some(sig);
                     }
@@ -931,7 +946,7 @@ pub(super) fn poll_view_live_update(
                 diff_state: state.view_diff_state,
             }
         };
-        view_runner.dispatch(job, None);
+        view_runner.dispatch(job, None, None);
         return;
     }
 
@@ -945,6 +960,14 @@ pub(super) fn poll_view_live_update(
         return;
     }
 
+    let head_changed = state
+        .view_signature
+        .as_ref()
+        .is_some_and(|prev| prev.head != sig.head);
+    let track_git = state.view_from_git || state.view_diff_state != ViewDiffState::Normal;
+    let refresh_meta_for =
+        (head_changed && track_git).then(|| (state.current_path.clone(), state.view_path.clone()));
+
     let job = match state.view_diff_state {
         ViewDiffState::Normal => ViewRefreshJob::File {
             dir: state.current_path.clone(),
@@ -957,7 +980,7 @@ pub(super) fn poll_view_live_update(
             diff_state,
         },
     };
-    view_runner.dispatch(job, Some(sig));
+    view_runner.dispatch(job, Some(sig), refresh_meta_for);
 }
 
 #[cfg(test)]

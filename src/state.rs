@@ -130,7 +130,7 @@ fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
-fn signature_with_git_meta(
+pub(crate) fn signature_with_git_meta(
     file_path: &Path,
     meta: Option<&crate::git::GitMetaPaths>,
 ) -> ViewSignature {
