@@ -75,6 +75,7 @@ peek --version          # show version
 | --------------------- | -------------------------- | ---------------------------- | ------------------------- | --------------------- |
 | `↑`/`↓` `j`/`k`       | Move selection             | Scroll / cycle matches       | Move cursor               | Move selection        |
 | `Ctrl+↑`/`↓` `PgUp`/`PgDn` | Jump 10 rows          | Scroll 10 lines              | Jump page / 10 lines      | Jump 10 rows          |
+| `Ctrl+←`/`→`          | Fast pan preview (16 cols) | Fast pan (when unwrapped)    | Jump word                 | Fast pan preview (16 cols) |
 | `Enter` `l`           | Open dir / view file       | —                            | Newline (auto-indent)     | Show diff / combined  |
 | `Space` / `→`         | Expand/collapse dir; `→` on file opens/focuses preview (or full View if narrow) | Pan right (when unwrapped) | — | Expand/collapse section; `→` on file opens/focuses diff preview (or full Diff if narrow) |
 | `←`                   | Pan left / return to list / close preview / collapse / parent | Pan left (when unwrapped) | Move cursor left | Pan left / return to list / close preview / collapse / header |

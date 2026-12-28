@@ -28,6 +28,7 @@ use runners::{
 
 const FAST_SCROLL_STEP: usize = 10;
 const HORIZONTAL_PAN_STEP: usize = 4;
+const FAST_HORIZONTAL_PAN_STEP: usize = 16;
 const PREVIEW_LEFT_GUARD: Duration = Duration::from_millis(250);
 
 pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) -> io::Result<()> {
@@ -338,6 +339,30 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                             }
                         }
                     }
+                }
+            }
+            Action::FastLeft => {
+                if state.preview.open
+                    && state.preview.focused
+                    && term_width >= PREVIEW_MIN_WIDTH
+                    && matches!(state.mode, Mode::Browse | Mode::GitStatus)
+                    && state.search_mode == SearchMode::Off
+                {
+                    state.preview_pan_left(FAST_HORIZONTAL_PAN_STEP);
+                } else if state.mode == Mode::View {
+                    state.view_pan_left(FAST_HORIZONTAL_PAN_STEP);
+                }
+            }
+            Action::FastRight => {
+                if state.preview.open
+                    && state.preview.focused
+                    && term_width >= PREVIEW_MIN_WIDTH
+                    && matches!(state.mode, Mode::Browse | Mode::GitStatus)
+                    && state.search_mode == SearchMode::Off
+                {
+                    state.preview_pan_right(FAST_HORIZONTAL_PAN_STEP);
+                } else if state.mode == Mode::View {
+                    state.view_pan_right(FAST_HORIZONTAL_PAN_STEP);
                 }
             }
             Action::Up => {
