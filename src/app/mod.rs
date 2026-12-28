@@ -584,11 +584,35 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     state.goto_line_cursor = 0;
                 } else if state.search_mode != SearchMode::Off {
                     state.search_cursor = 0;
-                } else if let Some(buf) = state.edit_buffer.as_mut()
-                    && state.mode == Mode::Edit
-                    && !buf.confirm_exit
+                } else if state.mode == Mode::Edit {
+                    if let Some(buf) = state.edit_buffer.as_mut()
+                        && !buf.confirm_exit
+                    {
+                        buf.move_home();
+                    }
+                } else if state.preview.open
+                    && state.preview.focused
+                    && term_width >= PREVIEW_MIN_WIDTH
+                    && matches!(state.mode, Mode::Browse | Mode::GitStatus)
                 {
-                    buf.move_home();
+                    state.error_message = None;
+                    state.preview.scroll = 0;
+                } else {
+                    state.error_message = None;
+                    match state.mode {
+                        Mode::Browse => {
+                            state.selected_index = 0;
+                            state.scroll_offset = 0;
+                        }
+                        Mode::View => {
+                            state.view_scroll = 0;
+                        }
+                        Mode::GitStatus => {
+                            state.git_selected = 0;
+                            state.git_scroll = 0;
+                        }
+                        Mode::Edit => {}
+                    }
                 }
             }
             Action::End => {
@@ -606,11 +630,37 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     state.goto_line_cursor = state.goto_line_query.chars().count();
                 } else if state.search_mode != SearchMode::Off {
                     state.search_cursor = state.search_query.chars().count();
-                } else if let Some(buf) = state.edit_buffer.as_mut()
-                    && state.mode == Mode::Edit
-                    && !buf.confirm_exit
+                } else if state.mode == Mode::Edit {
+                    if let Some(buf) = state.edit_buffer.as_mut()
+                        && !buf.confirm_exit
+                    {
+                        buf.move_end();
+                    }
+                } else if state.preview.open
+                    && state.preview.focused
+                    && term_width >= PREVIEW_MIN_WIDTH
+                    && matches!(state.mode, Mode::Browse | Mode::GitStatus)
                 {
-                    buf.move_end();
+                    state.error_message = None;
+                    state.preview.scroll = state.preview.max_scroll;
+                } else {
+                    state.error_message = None;
+                    match state.mode {
+                        Mode::Browse => {
+                            if !state.entries.is_empty() {
+                                state.selected_index = state.entries.len() - 1;
+                            }
+                        }
+                        Mode::View => {
+                            state.view_scroll = state.view_max_scroll;
+                        }
+                        Mode::GitStatus => {
+                            if !state.git_entries.is_empty() {
+                                state.git_selected = state.git_entries.len() - 1;
+                            }
+                        }
+                        Mode::Edit => {}
+                    }
                 }
             }
             Action::PageUp => {

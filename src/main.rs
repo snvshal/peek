@@ -41,6 +41,7 @@ fn main() -> io::Result<()> {
             println!("  \u{2191}\u{2193}/j/k            Move / scroll");
             println!("  Ctrl+\u{2191}\u{2193}/PgUp/Dn  Fast scroll (10 lines)");
             println!("  Ctrl+\u{2190}\u{2192}           Fast pan (16 cols) / word jump in Edit");
+            println!("  Home/End          Jump to top / bottom (line start/end in Edit)");
             println!("  Enter/l           Open directory or file");
             println!(
                 "  Space/\u{2192}           Expand/collapse or open/focus preview (full View if narrow)"
