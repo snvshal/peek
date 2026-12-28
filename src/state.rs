@@ -1044,15 +1044,15 @@ impl AppState {
         }
         self.rebuild_git_entries();
 
-        if !self.git_entries.is_empty() {
-            let restored = prev_key.and_then(|(is_header, display_path, category, path)| {
-                self.git_entries.iter().position(|e| {
-                    if is_header {
-                        e.is_header && e.display_path == display_path
-                    } else {
-                        !e.is_header && e.category == category && e.path == path
-                    }
-                })
+        if !self.git_entries.is_empty()
+            && let Some((is_header, display_path, category, path)) = prev_key
+        {
+            let restored = self.git_entries.iter().position(|e| {
+                if is_header {
+                    e.is_header && e.display_path == display_path
+                } else {
+                    !e.is_header && e.category == category && e.path == path
+                }
             });
             self.git_selected =
                 restored.unwrap_or_else(|| prev_idx.min(self.git_entries.len() - 1));

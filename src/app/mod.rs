@@ -1379,6 +1379,8 @@ mod tests {
         }
         assert!(!state.git_loading);
         assert!(!state.git_entries.is_empty());
+        assert_eq!(state.git_selected, 1);
+        assert!(!state.git_entries[state.git_selected].is_header);
 
         // 2. Exiting Quick Edit from an unstaged diff view reloads the diff asynchronously.
         state.enter_view(
