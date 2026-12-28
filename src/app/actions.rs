@@ -473,10 +473,16 @@ pub(super) fn edit_file(
 
     let refresh_err = state.refresh().err();
 
-    if let Err(e) = result {
-        state.error_message = Some(format!("Editor error: {}", e));
-    } else if let Some(e) = refresh_err {
-        state.error_message = Some(format!("Refresh failed: {}", e));
+    match result {
+        Err(e) => state.error_message = Some(format!("Editor error: {}", e)),
+        Ok(status) if !status.success() => {
+            state.error_message = Some(format!("Editor exited with status {}", status));
+        }
+        Ok(_) => {
+            if let Some(e) = refresh_err {
+                state.error_message = Some(format!("Refresh failed: {}", e));
+            }
+        }
     }
     state.invalidate_preview();
     state.browse_git_marks_dir = None;

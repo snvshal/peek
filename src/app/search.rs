@@ -261,14 +261,29 @@ fn parse_search_output(output: &str, base_dir: &Path) -> Vec<SearchResult> {
 }
 
 fn is_whole_word(text: &str, query: &str) -> bool {
-    text.find(query).is_some_and(|byte_pos| {
-        let is_word = |c: char| c.is_alphanumeric() || c == '_';
-        let chars: Vec<char> = text.chars().collect();
-        let query_chars: Vec<char> = query.chars().collect();
+    if query.is_empty() {
+        return false;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let chars: Vec<char> = text.chars().collect();
+    let query_len = query.chars().count();
+    text.match_indices(query).any(|(byte_pos, _)| {
         let char_pos = text[..byte_pos].chars().count();
         let before_ok = char_pos == 0 || !is_word(chars[char_pos - 1]);
-        let after_ok = char_pos + query_chars.len() >= chars.len()
-            || !is_word(chars[char_pos + query_chars.len()]);
+        let after_ok = char_pos + query_len >= chars.len() || !is_word(chars[char_pos + query_len]);
         before_ok && after_ok
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_whole_word;
+
+    #[test]
+    fn whole_word_checks_later_occurrences() {
+        assert!(is_whole_word("foobar-foo.txt", "foo"));
+        assert!(!is_whole_word("foobar.txt", "foo"));
+        assert!(is_whole_word("foo_bar-foo", "foo"));
+        assert!(!is_whole_word("foo", ""));
+    }
 }
