@@ -223,7 +223,25 @@ fn validate_relative_path(raw: &str) -> io::Result<(PathBuf, String)> {
 pub fn create_file_or_dir(base_dir: &Path, raw: &str, force_dir: bool) -> io::Result<String> {
     let is_dir = force_dir || raw.trim_end().ends_with(['/', '\\']);
     let (rel, top_name) = validate_relative_path(raw)?;
-    let target = base_dir.join(&rel);
+
+    // Refuse traversing any existing symlink component (prevents escaping base_dir).
+    let mut cur = base_dir.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Refusing to traverse symlink '{}'",
+                    comp.as_os_str().to_string_lossy()
+                ),
+            ));
+        }
+    }
+
+    let target = cur;
 
     if target.symlink_metadata().is_ok() {
         return Err(io::Error::new(
@@ -473,5 +491,21 @@ mod tests {
         assert_eq!(open[2].depth, 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_file_refuses_symlink_parent_escape() {
+        let base = make_temp_dir("sym_base");
+        let outside = make_temp_dir("sym_outside");
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let err = create_file_or_dir(&base, "link/escape.txt", false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!outside.join("escape.txt").exists());
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

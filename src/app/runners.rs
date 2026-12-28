@@ -499,11 +499,19 @@ impl ViewRefreshRunner {
                 }
                 None => (None, None, signature),
             };
-            if branch.is_none()
-                && let ViewRefreshJob::Log { ref dir }
-                | ViewRefreshJob::CombinedDiff { ref dir, .. } = job
-            {
-                branch = git::get_branch(dir);
+            if branch.is_none() {
+                match &job {
+                    ViewRefreshJob::Log { dir }
+                    | ViewRefreshJob::CombinedDiff { dir, .. }
+                    | ViewRefreshJob::File {
+                        dir,
+                        check_git_status: true,
+                        ..
+                    } => {
+                        branch = git::get_branch(dir);
+                    }
+                    _ => {}
+                }
             }
             let payload = execute_view_refresh_job(job, &cancel);
             if !cancel.load(Ordering::Relaxed) {

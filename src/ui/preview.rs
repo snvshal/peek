@@ -208,17 +208,23 @@ pub(super) fn render_preview_pane(frame: &mut Frame, area: Rect, state: &mut App
     };
     let content_w = list_area.width as usize;
 
+    let max_line_w = all_lines
+        .iter()
+        .map(|raw| {
+            if raw.contains('\t') {
+                expand_tabs_for_preview(raw).width()
+            } else {
+                raw.width()
+            }
+        })
+        .max()
+        .unwrap_or(0);
     let visible: Vec<(&str, String)> = all_lines
         .into_iter()
         .skip(scroll)
         .take(height)
         .map(|raw| (raw, expand_tabs_for_preview(raw)))
         .collect();
-    let max_line_w = visible
-        .iter()
-        .map(|(_, exp)| exp.width())
-        .max()
-        .unwrap_or(0);
 
     if state.preview.is_diff {
         let text_w = content_w.saturating_sub(1);

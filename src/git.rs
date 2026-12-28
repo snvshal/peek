@@ -466,7 +466,10 @@ pub(crate) fn commit_message(dir: &Path, message: &str) -> Result<(), String> {
 
 pub(crate) fn run_paths(dir: &Path, args: &[&str], paths: &[PathBuf]) -> Result<(), String> {
     let mut cmd = Command::new("git");
-    cmd.args(args).current_dir(dir).stdin(Stdio::null());
+    cmd.arg("--literal-pathspecs")
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null());
     for p in paths {
         cmd.arg(p);
     }
@@ -514,9 +517,16 @@ pub(crate) fn get_file_git_status(
     cancel: Option<&AtomicBool>,
 ) -> (bool, bool, bool) {
     let mut cmd = Command::new("git");
-    cmd.args(["status", "--porcelain", "-z", "-uall", "--"])
-        .arg(file_path)
-        .current_dir(current_path);
+    cmd.args([
+        "--literal-pathspecs",
+        "status",
+        "--porcelain",
+        "-z",
+        "-uall",
+        "--",
+    ])
+    .arg(file_path)
+    .current_dir(current_path);
     if let Ok(out) = run_command_capped(&mut cmd, MAX_GIT_STATUS_BYTES, cancel)
         && !out.cancelled
         && out.status.success()
@@ -559,7 +569,7 @@ pub(crate) fn diff_unstaged(
     cancel: Option<&AtomicBool>,
 ) -> (String, bool) {
     let mut cmd = Command::new("git");
-    cmd.args(["diff", "--color=never", "--"])
+    cmd.args(["--literal-pathspecs", "diff", "--color=never", "--"])
         .arg(file_path)
         .current_dir(current_path);
     let (diff, truncated) = run_diff_command(&mut cmd, cancel);
@@ -579,9 +589,15 @@ pub(crate) fn diff_staged(
     cancel: Option<&AtomicBool>,
 ) -> (String, bool) {
     let mut cmd = Command::new("git");
-    cmd.args(["diff", "--cached", "--color=never", "--"])
-        .arg(file_path)
-        .current_dir(current_path);
+    cmd.args([
+        "--literal-pathspecs",
+        "diff",
+        "--cached",
+        "--color=never",
+        "--",
+    ])
+    .arg(file_path)
+    .current_dir(current_path);
     let (diff, truncated) = run_diff_command(&mut cmd, cancel);
     if diff.is_empty() {
         ("No staged changes in Git for this file".to_string(), false)
@@ -1070,6 +1086,36 @@ RM both -> arrow.txt\0orig.txt\0\
             Some(crate::state::BrowseGitMark::Untracked)
         );
         assert!(!sub_marks.contains_key("src"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_paths_treats_glob_filenames_literally() {
+        let dir = temp_repo("literal_pathspec");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .expect("git must be installed");
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init"]);
+        let star = dir.join("*.txt");
+        std::fs::write(&star, "star\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+
+        super::stage_paths(&dir, std::slice::from_ref(&star)).unwrap();
+        let status = super::read_status(&dir, None).unwrap();
+        let (staged, _, untracked) = status.groups;
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].display_path, "*.txt");
+        assert_eq!(untracked.len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
