@@ -340,6 +340,7 @@ struct ViewRefreshResponse {
     signature: Option<crate::state::ViewSignature>,
     git_meta: Option<git::GitMetaPaths>,
     branch: Option<String>,
+    next_view_state: Option<(ViewDiffState, Option<String>)>,
     payload: Option<ViewRefreshOutput>,
 }
 
@@ -362,6 +363,11 @@ pub(super) enum ViewRefreshJob {
         path: PathBuf,
         diff_state: ViewDiffState,
     },
+    CycleGit {
+        dir: PathBuf,
+        path: PathBuf,
+        current_state: ViewDiffState,
+    },
 }
 
 type ViewRefreshOutput = (
@@ -373,12 +379,20 @@ type ViewRefreshOutput = (
     Option<(bool, bool, bool)>,
 );
 
-fn execute_view_refresh_job(job: ViewRefreshJob, cancel: &AtomicBool) -> Option<ViewRefreshOutput> {
+type ViewStateUpdate = (ViewDiffState, Option<String>);
+
+fn execute_view_refresh_job(
+    job: ViewRefreshJob,
+    cancel: &AtomicBool,
+) -> (Option<ViewRefreshOutput>, Option<ViewStateUpdate>) {
     match job {
-        ViewRefreshJob::Log { dir } => git::log(&dir, Some(cancel)).ok().map(|(c, t)| {
-            let lc = c.lines().count();
-            (c, t, false, lc, "Log updated", None)
-        }),
+        ViewRefreshJob::Log { dir } => (
+            git::log(&dir, Some(cancel)).ok().map(|(c, t)| {
+                let lc = c.lines().count();
+                (c, t, false, lc, "Log updated", None)
+            }),
+            None,
+        ),
         ViewRefreshJob::CombinedDiff { dir, diff_state } => {
             let reloaded = match diff_state {
                 ViewDiffState::Staged => git::diff_all(&dir, "Staged Changes", Some(cancel)).ok(),
@@ -401,30 +415,38 @@ fn execute_view_refresh_job(job: ViewRefreshJob, cancel: &AtomicBool) -> Option<
                 }
                 ViewDiffState::Normal => None,
             };
-            reloaded.map(|(c, t)| {
-                let lc = c.lines().count();
-                (c, t, false, lc, "Diff updated", None)
-            })
+            (
+                reloaded.map(|(c, t)| {
+                    let lc = c.lines().count();
+                    (c, t, false, lc, "Diff updated", None)
+                }),
+                None,
+            )
         }
         ViewRefreshJob::File {
             dir,
             path,
             check_git_status,
         } => {
-            let loaded = viewer::load_file(&path).ok()?;
+            let Ok(loaded) = viewer::load_file(&path) else {
+                return (None, None);
+            };
             let git_flags =
                 check_git_status.then(|| git::get_file_git_status(&dir, &path, Some(cancel)));
             if cancel.load(Ordering::Relaxed) {
-                return None;
+                return (None, None);
             }
-            Some((
-                loaded.content,
-                loaded.truncated,
-                loaded.is_binary,
-                loaded.line_count,
-                "File updated on disk",
-                git_flags,
-            ))
+            (
+                Some((
+                    loaded.content,
+                    loaded.truncated,
+                    loaded.is_binary,
+                    loaded.line_count,
+                    "File updated on disk",
+                    git_flags,
+                )),
+                None,
+            )
         }
         ViewRefreshJob::SingleDiff {
             dir,
@@ -435,21 +457,111 @@ fn execute_view_refresh_job(job: ViewRefreshJob, cancel: &AtomicBool) -> Option<
                 ViewDiffState::Staged => git::diff_staged(&dir, &path, Some(cancel)),
                 ViewDiffState::Unstaged => git::diff_unstaged(&dir, &path, Some(cancel)),
                 ViewDiffState::Untracked => git::diff_untracked(&dir, &path, Some(cancel)),
-                ViewDiffState::Normal => return None,
+                ViewDiffState::Normal => return (None, None),
             };
             let git_flags = git::get_file_git_status(&dir, &path, Some(cancel));
             if cancel.load(Ordering::Relaxed) {
-                return None;
+                return (None, None);
             }
             let lc = content.lines().count();
-            Some((
-                content,
-                truncated,
-                false,
-                lc,
-                "Diff updated",
-                Some(git_flags),
-            ))
+            (
+                Some((
+                    content,
+                    truncated,
+                    false,
+                    lc,
+                    "Diff updated",
+                    Some(git_flags),
+                )),
+                None,
+            )
+        }
+        ViewRefreshJob::CycleGit {
+            dir,
+            path,
+            current_state,
+        } => {
+            let (has_staged, has_unstaged, is_untracked) =
+                git::get_file_git_status(&dir, &path, Some(cancel));
+            if cancel.load(Ordering::Relaxed) {
+                return (None, None);
+            }
+            let next_state = match current_state {
+                ViewDiffState::Normal => {
+                    if has_unstaged {
+                        ViewDiffState::Unstaged
+                    } else if has_staged {
+                        ViewDiffState::Staged
+                    } else if is_untracked {
+                        ViewDiffState::Untracked
+                    } else {
+                        ViewDiffState::Unstaged
+                    }
+                }
+                ViewDiffState::Unstaged => {
+                    if has_staged {
+                        ViewDiffState::Staged
+                    } else {
+                        ViewDiffState::Normal
+                    }
+                }
+                ViewDiffState::Staged | ViewDiffState::Untracked => ViewDiffState::Normal,
+            };
+            let next_status = match next_state {
+                ViewDiffState::Normal => None,
+                ViewDiffState::Unstaged => Some(
+                    if has_unstaged {
+                        "Unstaged"
+                    } else {
+                        "No Changes"
+                    }
+                    .to_string(),
+                ),
+                ViewDiffState::Staged => Some("Staged".to_string()),
+                ViewDiffState::Untracked => Some("Untracked".to_string()),
+            };
+            let (content, truncated, is_binary, lc) = match next_state {
+                ViewDiffState::Normal => {
+                    let Ok(loaded) = viewer::load_file(&path) else {
+                        return (None, None);
+                    };
+                    (
+                        loaded.content,
+                        loaded.truncated,
+                        loaded.is_binary,
+                        loaded.line_count,
+                    )
+                }
+                ViewDiffState::Unstaged => {
+                    let (c, t) = git::diff_unstaged(&dir, &path, Some(cancel));
+                    let lc = c.lines().count();
+                    (c, t, false, lc)
+                }
+                ViewDiffState::Staged => {
+                    let (c, t) = git::diff_staged(&dir, &path, Some(cancel));
+                    let lc = c.lines().count();
+                    (c, t, false, lc)
+                }
+                ViewDiffState::Untracked => {
+                    let (c, t) = git::diff_untracked(&dir, &path, Some(cancel));
+                    let lc = c.lines().count();
+                    (c, t, false, lc)
+                }
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return (None, None);
+            }
+            (
+                Some((
+                    content,
+                    truncated,
+                    is_binary,
+                    lc,
+                    "Diff updated",
+                    Some((has_staged, has_unstaged, is_untracked)),
+                )),
+                Some((next_state, next_status)),
+            )
         }
     }
 }
@@ -521,13 +633,14 @@ impl ViewRefreshRunner {
                     _ => {}
                 }
             }
-            let payload = execute_view_refresh_job(job, &cancel);
+            let (payload, next_view_state) = execute_view_refresh_job(job, &cancel);
             if !cancel.load(Ordering::Relaxed) {
                 let _ = tx.send(ViewRefreshResponse {
                     generation,
                     signature,
                     git_meta,
                     branch,
+                    next_view_state,
                     payload,
                 });
             }
@@ -563,6 +676,10 @@ impl ViewRefreshRunner {
                             state.view_has_unstaged = has_unstaged;
                             state.view_is_untracked = is_untracked;
                         }
+                        if let Some((next_state, next_status)) = resp.next_view_state {
+                            state.view_diff_state = next_state;
+                            state.view_file_status = next_status;
+                        }
                         if state.view_loading {
                             state.view_loading = false;
                             state.view_content = content;
@@ -573,6 +690,8 @@ impl ViewRefreshRunner {
                             state.view_max_scroll = 0;
                             state.view_hscroll = 0;
                             state.view_max_hscroll = 0;
+                            state.view_top_logical_line = 0;
+                            state.view_pending_line = None;
                         } else {
                             apply_view_reload(
                                 state, content, truncated, is_binary, line_count, notice,
@@ -580,7 +699,7 @@ impl ViewRefreshRunner {
                         }
                     } else if state.view_loading {
                         state.view_loading = false;
-                        state.view_content = "Failed to load Git output".to_string();
+                        state.view_content = "Failed to load content".to_string();
                         state.view_line_count = 1;
                     }
                 }

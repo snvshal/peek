@@ -18,7 +18,8 @@ use crate::ui;
 
 use actions::{
     apply_file_prompt, exit_edit_mode, handle_builtin_edit, handle_edit, handle_git_log,
-    handle_git_open, handle_git_toggle_stage, handle_open, is_readonly_git_view,
+    handle_git_open, handle_git_toggle_stage, handle_open, handle_view_git_cycle,
+    is_readonly_git_view,
 };
 use runners::{
     BrowseGitRunner, GitRefreshRunner, PreviewRunner, SearchRunner, ViewRefreshRunner,
@@ -894,179 +895,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                             }
                         }
                     } else if state.mode == Mode::View {
-                        if is_readonly_git_view(&state) {
-                            continue;
-                        }
-                        let (has_staged, has_unstaged, is_untracked) =
-                            crate::git::get_file_git_status(
-                                &state.current_path,
-                                &state.view_path,
-                                None,
-                            );
-                        state.view_has_staged = has_staged;
-                        state.view_has_unstaged = has_unstaged;
-                        state.view_is_untracked = is_untracked;
-                        view_runner.cancel_pending();
-
-                        if state.view_from_git {
-                            if state.view_diff_state != ViewDiffState::Normal {
-                                match crate::viewer::load_file(&state.view_path) {
-                                    Ok(content) => {
-                                        state.view_content = content.content;
-                                        state.view_scroll = 0;
-                                        state.view_hscroll = 0;
-                                        state.view_max_hscroll = 0;
-                                        state.view_top_logical_line = 0;
-                                        state.view_is_binary = content.is_binary;
-                                        state.view_truncated = content.truncated;
-                                        state.view_line_count = content.line_count;
-                                        state.view_diff_state = ViewDiffState::Normal;
-                                        state.view_update_notice = None;
-                                        state.refresh_view_signature();
-                                        state.error_message = None;
-                                    }
-                                    Err(e) => {
-                                        state.error_message =
-                                            Some(format!("Cannot read file: {}", e));
-                                    }
-                                }
-                            } else {
-                                let target_state = match state.view_file_status.as_deref() {
-                                    Some("Staged") => ViewDiffState::Staged,
-                                    Some("Unstaged") => ViewDiffState::Unstaged,
-                                    Some("Untracked") => ViewDiffState::Untracked,
-                                    _ => ViewDiffState::Unstaged,
-                                };
-                                let (diff_content, truncated) = match target_state {
-                                    ViewDiffState::Staged => crate::git::diff_staged(
-                                        &state.current_path,
-                                        &state.view_path,
-                                        None,
-                                    ),
-                                    ViewDiffState::Unstaged => crate::git::diff_unstaged(
-                                        &state.current_path,
-                                        &state.view_path,
-                                        None,
-                                    ),
-                                    ViewDiffState::Untracked => crate::git::diff_untracked(
-                                        &state.current_path,
-                                        &state.view_path,
-                                        None,
-                                    ),
-                                    ViewDiffState::Normal => (String::new(), false),
-                                };
-                                state.view_content = diff_content;
-                                state.view_scroll = 0;
-                                state.view_hscroll = 0;
-                                state.view_max_hscroll = 0;
-                                state.view_top_logical_line = 0;
-                                state.view_diff_state = target_state;
-                                state.view_line_count = state.view_content.lines().count();
-                                state.view_is_binary = false;
-                                state.view_truncated = truncated;
-                                state.view_update_notice = None;
-                                state.refresh_view_signature();
-                            }
-                        } else {
-                            let next_state = match state.view_diff_state {
-                                ViewDiffState::Normal => {
-                                    if has_unstaged {
-                                        ViewDiffState::Unstaged
-                                    } else if has_staged {
-                                        ViewDiffState::Staged
-                                    } else if is_untracked {
-                                        ViewDiffState::Untracked
-                                    } else {
-                                        ViewDiffState::Unstaged
-                                    }
-                                }
-                                ViewDiffState::Unstaged => {
-                                    if has_staged {
-                                        ViewDiffState::Staged
-                                    } else {
-                                        ViewDiffState::Normal
-                                    }
-                                }
-                                ViewDiffState::Staged => ViewDiffState::Normal,
-                                ViewDiffState::Untracked => ViewDiffState::Normal,
-                            };
-
-                            match next_state {
-                                ViewDiffState::Normal => {
-                                    match crate::viewer::load_file(&state.view_path) {
-                                        Ok(content) => {
-                                            state.view_content = content.content;
-                                            state.view_scroll = 0;
-                                            state.view_is_binary = content.is_binary;
-                                            state.view_truncated = content.truncated;
-                                            state.view_line_count = content.line_count;
-                                            state.view_diff_state = ViewDiffState::Normal;
-                                            state.view_file_status = None;
-                                            state.view_update_notice = None;
-                                            state.refresh_view_signature();
-                                            state.error_message = None;
-                                        }
-                                        Err(e) => {
-                                            state.error_message =
-                                                Some(format!("Cannot read file: {}", e));
-                                        }
-                                    }
-                                }
-                                ViewDiffState::Unstaged => {
-                                    let (diff_content, truncated) = crate::git::diff_unstaged(
-                                        &state.current_path,
-                                        &state.view_path,
-                                        None,
-                                    );
-                                    let label = if has_unstaged {
-                                        "Unstaged"
-                                    } else {
-                                        "No Changes"
-                                    };
-                                    state.enter_view(
-                                        state.view_path.clone(),
-                                        diff_content,
-                                        ViewDiffState::Unstaged,
-                                        false,
-                                        Some(label.to_string()),
-                                        truncated,
-                                    );
-                                    state.refresh_view_signature();
-                                }
-                                ViewDiffState::Staged => {
-                                    let (diff_content, truncated) = crate::git::diff_staged(
-                                        &state.current_path,
-                                        &state.view_path,
-                                        None,
-                                    );
-                                    state.enter_view(
-                                        state.view_path.clone(),
-                                        diff_content,
-                                        ViewDiffState::Staged,
-                                        false,
-                                        Some("Staged".to_string()),
-                                        truncated,
-                                    );
-                                    state.refresh_view_signature();
-                                }
-                                ViewDiffState::Untracked => {
-                                    let (diff_content, truncated) = crate::git::diff_untracked(
-                                        &state.current_path,
-                                        &state.view_path,
-                                        None,
-                                    );
-                                    state.enter_view(
-                                        state.view_path.clone(),
-                                        diff_content,
-                                        ViewDiffState::Untracked,
-                                        false,
-                                        Some("Untracked".to_string()),
-                                        truncated,
-                                    );
-                                    state.refresh_view_signature();
-                                }
-                            }
-                        }
+                        handle_view_git_cycle(&mut state, &mut view_runner);
                     }
                 }
             }
@@ -1378,6 +1207,106 @@ mod tests {
             assert_eq!(filtered.len(), 1);
             assert_eq!(filtered[0].path, dot_file);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn view_git_cycle_loads_async_for_browse_and_git_status_views() {
+        use super::actions::handle_view_git_cycle;
+        use std::process::Command;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("peek_view_git_cycle_test_{}", nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git_ok = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .expect("git command failed to spawn");
+            assert!(status.success(), "git {:?} failed", args);
+        };
+        git_ok(&["init"]);
+        git_ok(&["config", "user.email", "test@example.com"]);
+        git_ok(&["config", "user.name", "Test"]);
+        let file = dir.join("tracked.txt");
+        std::fs::write(&file, "base\n").unwrap();
+        git_ok(&["add", "tracked.txt"]);
+        git_ok(&["commit", "-m", "init"]);
+
+        // Create both staged and unstaged edits.
+        std::fs::write(&file, "staged\n").unwrap();
+        git_ok(&["add", "tracked.txt"]);
+        std::fs::write(&file, "unstaged\n").unwrap();
+
+        let wait_loaded = |state: &mut AppState, runner: &mut ViewRefreshRunner| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while state.view_loading && Instant::now() < deadline {
+                runner.poll(state);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!state.view_loading, "view stayed stuck loading");
+        };
+
+        // 1. Opened from Browse: cycles Normal -> Unstaged -> Staged -> Normal.
+        let mut state = AppState::new(dir.clone());
+        state.enter_view(
+            file.clone(),
+            "unstaged\n".to_string(),
+            ViewDiffState::Normal,
+            false,
+            None,
+            false,
+        );
+        let mut runner = ViewRefreshRunner::new();
+
+        handle_view_git_cycle(&mut state, &mut runner);
+        assert!(state.view_loading);
+        assert_eq!(state.view_content, "Loading…");
+        wait_loaded(&mut state, &mut runner);
+        assert_eq!(state.view_diff_state, ViewDiffState::Unstaged);
+        assert_eq!(state.view_file_status.as_deref(), Some("Unstaged"));
+        assert!(state.view_content.contains("+unstaged"));
+
+        handle_view_git_cycle(&mut state, &mut runner);
+        assert!(state.view_loading);
+        wait_loaded(&mut state, &mut runner);
+        assert_eq!(state.view_diff_state, ViewDiffState::Staged);
+        assert_eq!(state.view_file_status.as_deref(), Some("Staged"));
+        assert!(state.view_content.contains("+staged"));
+
+        handle_view_git_cycle(&mut state, &mut runner);
+        assert!(state.view_loading);
+        wait_loaded(&mut state, &mut runner);
+        assert_eq!(state.view_diff_state, ViewDiffState::Normal);
+        assert_eq!(state.view_file_status, None);
+        assert_eq!(state.view_content, "unstaged\n");
+
+        // 2. Opened from Git Status: toggles Staged -> Normal -> Staged.
+        state.enter_view(
+            file.clone(),
+            "initial\n".to_string(),
+            ViewDiffState::Staged,
+            true,
+            Some("Staged".to_string()),
+            false,
+        );
+        handle_view_git_cycle(&mut state, &mut runner);
+        assert!(state.view_loading);
+        assert_eq!(state.view_diff_state, ViewDiffState::Normal);
+        assert_eq!(state.view_file_status.as_deref(), Some("Staged"));
+        wait_loaded(&mut state, &mut runner);
+        assert_eq!(state.view_content, "unstaged\n");
+
+        handle_view_git_cycle(&mut state, &mut runner);
+        assert!(state.view_loading);
+        assert_eq!(state.view_diff_state, ViewDiffState::Staged);
+        wait_loaded(&mut state, &mut runner);
+        assert!(state.view_content.contains("+staged"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

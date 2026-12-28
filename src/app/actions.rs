@@ -152,6 +152,64 @@ pub(super) fn handle_git_log(state: &mut AppState, view_runner: &mut ViewRefresh
     view_runner.dispatch(ViewRefreshJob::Log { dir }, None, None);
 }
 
+pub(super) fn handle_view_git_cycle(state: &mut AppState, view_runner: &mut ViewRefreshRunner) {
+    if is_readonly_git_view(state) {
+        return;
+    }
+    let dir = state.current_path.clone();
+    let path = state.view_path.clone();
+
+    let job = if state.view_from_git {
+        if state.view_diff_state != ViewDiffState::Normal {
+            state.view_diff_state = ViewDiffState::Normal;
+            ViewRefreshJob::File {
+                dir: dir.clone(),
+                path: path.clone(),
+                check_git_status: true,
+            }
+        } else {
+            let target_state = match state.view_file_status.as_deref() {
+                Some("Staged") => ViewDiffState::Staged,
+                Some("Unstaged") => ViewDiffState::Unstaged,
+                Some("Untracked") => ViewDiffState::Untracked,
+                _ => ViewDiffState::Unstaged,
+            };
+            state.view_diff_state = target_state;
+            ViewRefreshJob::SingleDiff {
+                dir: dir.clone(),
+                path: path.clone(),
+                diff_state: target_state,
+            }
+        }
+    } else {
+        // Avoid re-running the same transition against a stale view_diff_state while loading.
+        if state.view_loading {
+            return;
+        }
+        ViewRefreshJob::CycleGit {
+            dir: dir.clone(),
+            path: path.clone(),
+            current_state: state.view_diff_state,
+        }
+    };
+
+    state.view_content = "Loading…".to_string();
+    state.view_line_count = 1;
+    state.view_scroll = 0;
+    state.view_max_scroll = 0;
+    state.view_hscroll = 0;
+    state.view_max_hscroll = 0;
+    state.view_top_logical_line = 0;
+    state.view_pending_line = None;
+    state.view_is_binary = false;
+    state.view_truncated = false;
+    state.view_update_notice = None;
+    state.view_loading = true;
+    state.error_message = None;
+    view_runner.cancel_pending();
+    view_runner.dispatch(job, None, Some((dir, path)));
+}
+
 pub(super) fn handle_git_toggle_stage(state: &mut AppState) {
     use crate::state::GitCategory;
 
