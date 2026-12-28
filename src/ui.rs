@@ -8,7 +8,8 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::state::{
-    AppState, FilePrompt, GitCategory, Mode, PREVIEW_MIN_WIDTH, SearchMode, ViewDiffState,
+    AppState, BrowseGitMark, FilePrompt, GitCategory, Mode, PREVIEW_MIN_WIDTH, SearchMode,
+    ViewDiffState,
 };
 use crate::theme;
 
@@ -605,6 +606,7 @@ fn render_browse_entries(frame: &mut Frame, area: Rect, state: &AppState) {
     let content_width = (area.width as usize).saturating_sub(if has_scrollbar { 1 } else { 0 });
     let show_sizes = content_width >= 34;
     let size_col_width = if show_sizes { 9usize } else { 0 };
+    let has_marks = state.is_git_repo && !state.browse_git_marks.is_empty();
 
     let list_area = Rect {
         x: area.x,
@@ -638,6 +640,18 @@ fn render_browse_entries(frame: &mut Frame, area: Rect, state: &AppState) {
 
             let indent = "  ".repeat(entry.depth);
             let raw_name = format!("{}{}", entry.name, suffix);
+            let mark = if has_marks {
+                entry
+                    .path
+                    .strip_prefix(&state.current_path)
+                    .ok()
+                    .and_then(|rel| {
+                        let key = rel.to_string_lossy().replace('\\', "/");
+                        state.browse_git_marks.get(&key).copied()
+                    })
+            } else {
+                None
+            };
             // Layout: [bar/sp][sp][indent][glyph(2)][name][gap][size(9)][sp]
             let left_fixed = 2 + indent.len() + glyph.width();
             let right_fixed = if show_sizes { size_col_width + 2 } else { 1 };
@@ -655,9 +669,19 @@ fn render_browse_entries(frame: &mut Frame, area: Rect, state: &AppState) {
             let used = left_fixed + name_w + if show_sizes { size_w + 1 } else { 1 };
             let gap = content_width.saturating_sub(used);
 
+            let mark_fg = mark.map(|m| match m {
+                BrowseGitMark::Staged => theme::STAGED,
+                BrowseGitMark::Unstaged => theme::UNSTAGED,
+                BrowseGitMark::Untracked => theme::UNTRACKED,
+            });
+
             let (bar, bar_style, name_style, glyph_style, row_fill_style, size_style) =
                 if is_selected {
-                    let fg = if entry.is_dir {
+                    let fg = if entry.is_hidden || entry.git_ignored {
+                        theme::SUBTLE
+                    } else if let Some(mfg) = mark_fg {
+                        mfg
+                    } else if entry.is_dir {
                         theme::ACCENT
                     } else if entry.is_symlink {
                         theme::SYMLINK
@@ -678,8 +702,10 @@ fn render_browse_entries(frame: &mut Frame, area: Rect, state: &AppState) {
                         theme::select_muted_style(),
                     )
                 } else {
-                    let fg = if entry.is_hidden {
+                    let fg = if entry.is_hidden || entry.git_ignored {
                         theme::MUTED
+                    } else if let Some(mfg) = mark_fg {
+                        mfg
                     } else {
                         base_fg
                     };

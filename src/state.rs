@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -77,6 +77,7 @@ pub struct FileEntry {
     pub is_symlink: bool,
     pub is_executable: bool,
     pub is_hidden: bool,
+    pub git_ignored: bool,
     pub size: u64,
 }
 
@@ -85,6 +86,13 @@ pub struct SearchResult {
     pub path: PathBuf,
     pub line: usize,
     pub content: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowseGitMark {
+    Staged,
+    Unstaged,
+    Untracked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +226,8 @@ pub struct AppState {
     pub view_is_untracked: bool,
     pub is_git_repo: bool,
     pub git_branch: Option<String>,
+    pub browse_git_marks: HashMap<String, BrowseGitMark>,
+    pub browse_git_marks_dir: Option<PathBuf>,
     pub edit_buffer: Option<crate::buffer::TextBuffer>,
     pub edit_return_mode: Mode,
     pub edit_viewport_height: usize,
@@ -285,6 +295,8 @@ impl AppState {
             view_is_untracked: false,
             is_git_repo: is_git,
             git_branch: None,
+            browse_git_marks: HashMap::new(),
+            browse_git_marks_dir: None,
             edit_buffer: None,
             edit_return_mode: Mode::Browse,
             edit_viewport_height: 20,
@@ -533,8 +545,19 @@ impl AppState {
         self.error_message = None;
         self.is_git_repo = Self::check_is_git_repo(&self.current_path);
         self.git_branch = if self.is_git_repo {
+            let paths: Vec<(PathBuf, bool)> = self
+                .entries
+                .iter()
+                .map(|e| (e.path.clone(), e.is_dir))
+                .collect();
+            let ignored = crate::git::ignored_paths(&self.current_path, &paths);
+            for entry in &mut self.entries {
+                entry.git_ignored = ignored.contains(&entry.path);
+            }
             self.get_git_branch()
         } else {
+            self.browse_git_marks.clear();
+            self.browse_git_marks_dir = None;
             None
         };
         Ok(())

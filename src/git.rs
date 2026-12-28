@@ -1,10 +1,11 @@
-use std::io;
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 
 use crate::process::{bytes_to_utf8_capped, run_command_capped};
-use crate::state::{GitCategory, GitEntry};
+use crate::state::{BrowseGitMark, GitCategory, GitEntry};
 use crate::viewer;
 
 pub(crate) const MAX_GIT_STATUS_BYTES: usize = 4 * 1024 * 1024;
@@ -140,6 +141,172 @@ pub(crate) fn metadata_paths(dir: &Path) -> Option<(PathBuf, PathBuf)> {
         }
     };
     Some((resolve(index_raw), resolve(head_raw)))
+}
+
+pub(crate) fn ignored_paths(dir: &Path, entries: &[(PathBuf, bool)]) -> HashSet<PathBuf> {
+    if entries.is_empty() {
+        return HashSet::new();
+    }
+
+    let mut stdin_bytes = Vec::new();
+    let mut lookup: HashMap<String, PathBuf> = HashMap::with_capacity(entries.len());
+
+    for (path, is_dir) in entries {
+        let Ok(rel) = path.strip_prefix(dir) else {
+            continue;
+        };
+        let mut key = rel.to_string_lossy().replace('\\', "/");
+        if key.is_empty() {
+            continue;
+        }
+        if *is_dir && !key.ends_with('/') {
+            key.push('/');
+        }
+        stdin_bytes.extend_from_slice(key.as_bytes());
+        stdin_bytes.push(0);
+        lookup.insert(key, path.clone());
+    }
+
+    if stdin_bytes.is_empty() {
+        return HashSet::new();
+    }
+
+    let Ok(mut child) = Command::new("git")
+        .args(["check-ignore", "--stdin", "-z"])
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return HashSet::new();
+    };
+
+    let writer = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&stdin_bytes);
+        })
+    });
+
+    let mut stdout_buf = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let remaining = MAX_GIT_STATUS_BYTES.saturating_sub(stdout_buf.len());
+                    if remaining == 0 {
+                        let _ = child.kill();
+                        break;
+                    }
+                    stdout_buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                    if stdout_buf.len() >= MAX_GIT_STATUS_BYTES {
+                        let _ = child.kill();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(h) = writer {
+        let _ = h.join();
+    }
+    let Ok(status) = child.wait() else {
+        return HashSet::new();
+    };
+    // git check-ignore exits 0 when matches are found, 1 when none are ignored.
+    if !status.success() {
+        return HashSet::new();
+    }
+
+    let mut ignored = HashSet::new();
+    for field in stdout_buf.split(|&b| b == 0) {
+        if field.is_empty() {
+            continue;
+        }
+        let raw = String::from_utf8_lossy(field).replace('\\', "/");
+        if let Some(path) = lookup
+            .get(&raw)
+            .or_else(|| lookup.get(&format!("{}/", raw.trim_end_matches('/'))))
+        {
+            ignored.insert(path.clone());
+        }
+    }
+    ignored
+}
+
+fn show_prefix(dir: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--show-prefix"])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let prefix = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+    Some(prefix.trim_end_matches('\n').to_string())
+}
+
+fn mark_priority(m: BrowseGitMark) -> u8 {
+    match m {
+        BrowseGitMark::Staged => 1,
+        BrowseGitMark::Untracked => 2,
+        BrowseGitMark::Unstaged => 3,
+    }
+}
+
+fn insert_mark(map: &mut HashMap<String, BrowseGitMark>, key: String, mark: BrowseGitMark) {
+    match map.get(&key).copied() {
+        Some(existing) if mark_priority(existing) >= mark_priority(mark) => {}
+        _ => {
+            map.insert(key, mark);
+        }
+    }
+}
+
+/// Compute per-entry Git markers relative to `dir` (including propagated parent folder marks).
+pub(crate) fn browse_status_marks(
+    dir: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Option<HashMap<String, BrowseGitMark>> {
+    let root = repo_root(dir)?;
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return None;
+    }
+    let prefix = show_prefix(dir)?;
+    let status = read_status(&root, cancel).ok()?;
+    let (staged, unstaged, untracked) = status.groups;
+    let mut marks: HashMap<String, BrowseGitMark> = HashMap::new();
+
+    let mut apply = |entries: Vec<GitEntry>, mark: BrowseGitMark| {
+        for entry in entries {
+            let norm = entry.display_path.replace('\\', "/");
+            let Some(rel) = norm.strip_prefix(&prefix) else {
+                continue;
+            };
+            if rel.is_empty() {
+                continue;
+            }
+            insert_mark(&mut marks, rel.to_string(), mark);
+            let mut cur = rel;
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                if parent.is_empty() {
+                    break;
+                }
+                insert_mark(&mut marks, parent.to_string(), mark);
+                cur = parent;
+            }
+        }
+    };
+
+    apply(staged, BrowseGitMark::Staged);
+    apply(untracked, BrowseGitMark::Untracked);
+    apply(unstaged, BrowseGitMark::Unstaged);
+    Some(marks)
 }
 
 pub(crate) fn repo_root(dir: &Path) -> Option<PathBuf> {
@@ -730,6 +897,117 @@ RM both -> arrow.txt\0orig.txt\0\
             get_file_git_status(&dir, &nested, None),
             (false, false, true)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignored_paths_detects_ignored_files_and_dirs_only_when_untracked() {
+        let dir = temp_repo("ignored_paths");
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .expect("git must be installed");
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test User"]);
+
+        std::fs::write(dir.join(".gitignore"), "target/\n*.log\n").unwrap();
+        let src_file = dir.join("src").join("main.rs");
+        std::fs::write(&src_file, "fn main() {}\n").unwrap();
+        let log_file = dir.join("debug.log");
+        std::fs::write(&log_file, "log\n").unwrap();
+        let target_dir = dir.join("target");
+        let target_child = target_dir.join("out.bin");
+        std::fs::write(&target_child, "bin\n").unwrap();
+
+        let entries = vec![
+            (src_file.clone(), false),
+            (log_file.clone(), false),
+            (target_dir.clone(), true),
+            (target_child.clone(), false),
+            (dir.join("tracked.log"), false),
+        ];
+        std::fs::write(dir.join("tracked.log"), "keep\n").unwrap();
+        run_git(&["add", "-f", "tracked.log"]);
+
+        let ignored = super::ignored_paths(&dir, &entries);
+        assert!(ignored.contains(&log_file));
+        assert!(ignored.contains(&target_dir));
+        assert!(ignored.contains(&target_child));
+        assert!(!ignored.contains(&src_file));
+        assert!(!ignored.contains(&dir.join("tracked.log")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browse_status_marks_handles_subdirs_and_priority() {
+        let dir = temp_repo("browse_marks");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .expect("git must be installed");
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test User"]);
+
+        std::fs::write(dir.join("src").join("staged.rs"), "v1\n").unwrap();
+        std::fs::write(dir.join("src").join("both.rs"), "v1\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        // Staged only
+        std::fs::write(dir.join("src").join("staged.rs"), "v2\n").unwrap();
+        run_git(&["add", "src/staged.rs"]);
+        // Both staged and unstaged -> Unstaged priority wins
+        std::fs::write(dir.join("src").join("both.rs"), "v2\n").unwrap();
+        run_git(&["add", "src/both.rs"]);
+        std::fs::write(dir.join("src").join("both.rs"), "v3\n").unwrap();
+        // Untracked inside subdir
+        std::fs::write(dir.join("src").join("new.rs"), "new\n").unwrap();
+
+        let root_marks = super::browse_status_marks(&dir, None).unwrap();
+        assert_eq!(
+            root_marks.get("src/staged.rs").copied(),
+            Some(crate::state::BrowseGitMark::Staged)
+        );
+        assert_eq!(
+            root_marks.get("src/both.rs").copied(),
+            Some(crate::state::BrowseGitMark::Unstaged)
+        );
+        assert_eq!(
+            root_marks.get("src/new.rs").copied(),
+            Some(crate::state::BrowseGitMark::Untracked)
+        );
+        assert_eq!(
+            root_marks.get("src").copied(),
+            Some(crate::state::BrowseGitMark::Unstaged)
+        );
+
+        let sub_marks = super::browse_status_marks(&dir.join("src"), None).unwrap();
+        assert_eq!(
+            sub_marks.get("staged.rs").copied(),
+            Some(crate::state::BrowseGitMark::Staged)
+        );
+        assert_eq!(
+            sub_marks.get("new.rs").copied(),
+            Some(crate::state::BrowseGitMark::Untracked)
+        );
+        assert!(!sub_marks.contains_key("src"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

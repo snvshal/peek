@@ -544,6 +544,112 @@ impl ViewRefreshRunner {
     }
 }
 
+struct BrowseGitResponse {
+    generation: u64,
+    dir: PathBuf,
+    marks: Option<std::collections::HashMap<String, crate::state::BrowseGitMark>>,
+}
+
+struct BrowseGitRunner {
+    tx: mpsc::Sender<BrowseGitResponse>,
+    rx: mpsc::Receiver<BrowseGitResponse>,
+    generation: u64,
+    cancel: Option<Arc<AtomicBool>>,
+    in_flight: bool,
+    last_refresh: Option<Instant>,
+    dirty: bool,
+}
+
+impl BrowseGitRunner {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx,
+            generation: 0,
+            cancel: None,
+            in_flight: false,
+            last_refresh: None,
+            dirty: true,
+        }
+    }
+
+    fn cancel_pending(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight = false;
+        if let Some(flag) = self.cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    fn sync(&mut self, state: &mut AppState) {
+        if !state.is_git_repo || state.mode != Mode::Browse || state.search_mode != SearchMode::Off
+        {
+            if !state.is_git_repo {
+                self.cancel_pending();
+                state.browse_git_marks.clear();
+                state.browse_git_marks_dir = None;
+            }
+            return;
+        }
+
+        let dir_changed = state.browse_git_marks_dir.as_ref() != Some(&state.current_path);
+        let timed_refresh = self
+            .last_refresh
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+        if !dir_changed && !self.dirty && !timed_refresh {
+            return;
+        }
+        if self.in_flight && !dir_changed {
+            return;
+        }
+
+        if dir_changed {
+            state.browse_git_marks.clear();
+            state.browse_git_marks_dir = Some(state.current_path.clone());
+        }
+        self.cancel_pending();
+        self.dirty = false;
+        self.last_refresh = Some(Instant::now());
+        let generation = self.generation;
+        let dir = state.current_path.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(Arc::clone(&cancel));
+        self.in_flight = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let marks = git::browse_status_marks(&dir, Some(&cancel));
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(BrowseGitResponse {
+                    generation,
+                    dir,
+                    marks,
+                });
+            }
+        });
+    }
+
+    fn poll(&mut self, state: &mut AppState) {
+        while let Ok(resp) = self.rx.try_recv() {
+            if resp.generation == self.generation {
+                self.in_flight = false;
+                self.cancel = None;
+                if let Some(marks) = resp.marks
+                    && state.current_path == resp.dir
+                    && state.is_git_repo
+                {
+                    state.browse_git_marks = marks;
+                    state.browse_git_marks_dir = Some(resp.dir);
+                }
+            }
+        }
+    }
+}
+
 struct PreviewResponse {
     generation: u64,
     content: String,
@@ -727,6 +833,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
     let mut git_runner = GitRefreshRunner::new();
     let mut view_runner = ViewRefreshRunner::new();
     let mut preview_runner = PreviewRunner::new();
+    let mut browse_git_runner = BrowseGitRunner::new();
 
     loop {
         git_runner.poll(&mut state);
@@ -747,6 +854,9 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
         let term_width = terminal.size()?.width;
         preview_runner.sync(&mut state, term_width);
         preview_runner.poll(&mut state);
+
+        browse_git_runner.poll(&mut state);
+        browse_git_runner.sync(&mut state);
 
         terminal.draw(|frame| ui::render(frame, &mut state))?;
 
@@ -851,6 +961,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         state.close_preview();
                         state.error_message = None;
                         state.mode = Mode::Browse;
+                        browse_git_runner.mark_dirty();
                     }
                 }
             }
@@ -2567,6 +2678,7 @@ fn exit_edit_mode(state: &mut AppState) {
         state.error_message = Some(format!("Refresh failed: {}", e));
     }
     state.invalidate_preview();
+    state.browse_git_marks_dir = None;
 }
 
 fn edit_file(

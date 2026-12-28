@@ -83,6 +83,7 @@ fn read_directory_depth(
             is_symlink,
             is_executable,
             is_hidden,
+            git_ignored: false,
             size,
         });
     }
