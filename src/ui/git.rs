@@ -302,9 +302,16 @@ pub(super) fn render_git_status(frame: &mut Frame, state: &mut AppState) {
                     let used = prefix_fixed + dir_part.width() + file_part.width();
                     let gap = content_width.saturating_sub(used);
 
+                    let guide_style = if is_selected {
+                        Style::new().bg(theme::SELECT_BG).fg(theme::MUTED)
+                    } else {
+                        Style::new().fg(theme::BORDER)
+                    };
+
                     let mut spans = vec![
                         Span::styled(bar, bar_style),
-                        Span::styled("   ", row_bg),
+                        Span::styled(" ", row_bg),
+                        Span::styled(theme::TREE_GUIDE, guide_style),
                         Span::styled(status_badge, status_style),
                         Span::styled("  ", row_bg),
                     ];

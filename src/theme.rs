@@ -37,6 +37,7 @@ pub const DIR_EXPANDED_GLYPH: &str = "▾ ";
 pub const FILE_GLYPH: &str = "  ";
 pub const LINK_GLYPH: &str = "↪ ";
 pub const EXEC_GLYPH: &str = "▪ ";
+pub const TREE_GUIDE: &str = "│ ";
 pub const SCROLL_TRACK: &str = "│";
 pub const SCROLL_THUMB: &str = "┃";
 

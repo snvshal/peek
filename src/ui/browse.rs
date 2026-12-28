@@ -391,6 +391,15 @@ fn render_browse_entries(frame: &mut Frame, area: Rect, state: &AppState) {
     let show_sizes = content_width >= 34;
     let size_col_width = if show_sizes { 9usize } else { 0 };
     let has_marks = state.is_git_repo && !state.browse_git_marks.is_empty();
+    let active_guide = state.selected_entry().and_then(|sel| {
+        if sel.is_dir && sel.is_expanded {
+            Some((sel.path.as_path(), sel.depth))
+        } else if sel.depth > 0 {
+            sel.path.parent().map(|parent| (parent, sel.depth - 1))
+        } else {
+            None
+        }
+    });
 
     let list_area = Rect {
         x: area.x,
@@ -422,7 +431,7 @@ fn render_browse_entries(frame: &mut Frame, area: Rect, state: &AppState) {
                 (theme::FILE_GLYPH, "", theme::TEXT)
             };
 
-            let indent = "  ".repeat(entry.depth);
+            let indent_width = entry.depth * 2;
             let raw_name = format!("{}{}", entry.name, suffix);
             let mark = if has_marks {
                 entry
@@ -437,7 +446,7 @@ fn render_browse_entries(frame: &mut Frame, area: Rect, state: &AppState) {
                 None
             };
             // Layout: [bar/sp][sp][indent][glyph(2)][name][gap][size(9)][sp]
-            let left_fixed = 2 + indent.len() + glyph.width();
+            let left_fixed = 2 + indent_width + glyph.width();
             let right_fixed = if show_sizes { size_col_width + 2 } else { 1 };
             let name_budget = content_width.saturating_sub(left_fixed + right_fixed);
             let display_name = theme::truncate_right(&raw_name, name_budget);
@@ -512,8 +521,18 @@ fn render_browse_entries(frame: &mut Frame, area: Rect, state: &AppState) {
                 Span::styled(bar, bar_style),
                 Span::styled(" ", row_fill_style),
             ];
-            if !indent.is_empty() {
-                spans.push(Span::styled(indent, row_fill_style));
+            for level in 0..entry.depth {
+                let is_active_guide = active_guide.is_some_and(|(parent, depth)| {
+                    depth == level && entry.path.starts_with(parent)
+                });
+                let guide_style = if is_selected {
+                    Style::new().bg(theme::SELECT_BG).fg(theme::MUTED)
+                } else if is_active_guide {
+                    Style::new().fg(theme::MUTED)
+                } else {
+                    Style::new().fg(theme::BORDER)
+                };
+                spans.push(Span::styled(theme::TREE_GUIDE, guide_style));
             }
             spans.push(Span::styled(glyph, glyph_style));
             spans.push(Span::styled(display_name, name_style));
