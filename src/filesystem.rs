@@ -51,6 +51,9 @@ fn read_directory_depth(
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".git" {
+            continue;
+        }
         let entry_path = entry.path();
 
         let sym_meta = fs::symlink_metadata(&entry_path)?;
@@ -416,16 +419,24 @@ mod tests {
         fs::write(dir.join("visible.txt"), "ok").unwrap();
         let dotfile = dir.join(".github_test");
         fs::write(&dotfile, "ci").unwrap();
+        fs::create_dir_all(dir.join(".git")).unwrap();
 
         #[cfg(windows)]
         {
-            // On Windows, dotfiles without FILE_ATTRIBUTE_HIDDEN stay visible.
+            // On Windows, dotfiles without FILE_ATTRIBUTE_HIDDEN stay visible, while .git is always hidden.
             let entries = read_directory(&dir, false).unwrap();
             assert_eq!(entries.len(), 2);
             assert!(
                 entries
                     .iter()
                     .any(|e| e.name == ".github_test" && !e.is_hidden)
+            );
+            assert!(!entries.iter().any(|e| e.name == ".git"));
+            assert!(
+                !read_directory(&dir, true)
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.name == ".git")
             );
 
             // Mark a file with the Windows Hidden attribute and verify it's filtered out.
@@ -450,13 +461,20 @@ mod tests {
 
         #[cfg(not(windows))]
         {
-            // Dotfiles without an OS hidden flag stay visible on non-Windows too.
+            // Dotfiles without an OS hidden flag stay visible on non-Windows too, while .git is always hidden.
             let entries = read_directory(&dir, false).unwrap();
             assert_eq!(entries.len(), 2);
             assert!(
                 entries
                     .iter()
                     .any(|e| e.name == ".github_test" && !e.is_hidden)
+            );
+            assert!(!entries.iter().any(|e| e.name == ".git"));
+            assert!(
+                !read_directory(&dir, true)
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.name == ".git")
             );
         }
 
