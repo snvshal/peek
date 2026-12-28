@@ -339,6 +339,7 @@ struct ViewRefreshResponse {
     generation: u64,
     signature: Option<crate::state::ViewSignature>,
     git_meta: Option<git::GitMetaPaths>,
+    branch: Option<String>,
     payload: Option<ViewRefreshOutput>,
 }
 
@@ -489,20 +490,28 @@ impl ViewRefreshRunner {
         self.in_flight = true;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let (git_meta, signature) = match refresh_meta_for {
+            let (git_meta, mut branch, signature) = match refresh_meta_for {
                 Some((dir, file_path)) => {
                     let meta = git::metadata_paths(&dir);
+                    let branch = git::get_branch(&dir);
                     let sig = signature_with_git_meta(&file_path, meta.as_ref());
-                    (meta, Some(sig))
+                    (meta, branch, Some(sig))
                 }
-                None => (None, signature),
+                None => (None, None, signature),
             };
+            if branch.is_none()
+                && let ViewRefreshJob::Log { ref dir }
+                | ViewRefreshJob::CombinedDiff { ref dir, .. } = job
+            {
+                branch = git::get_branch(dir);
+            }
             let payload = execute_view_refresh_job(job, &cancel);
             if !cancel.load(Ordering::Relaxed) {
                 let _ = tx.send(ViewRefreshResponse {
                     generation,
                     signature,
                     git_meta,
+                    branch,
                     payload,
                 });
             }
@@ -525,6 +534,9 @@ impl ViewRefreshRunner {
                     // failures (e.g. unreadable file during atomic rename) retry automatically.
                     if let Some(meta) = resp.git_meta {
                         state.view_git_meta = Some(meta);
+                    }
+                    if let Some(branch) = resp.branch {
+                        state.git_branch = Some(branch);
                     }
                     if let Some(sig) = resp.signature {
                         state.view_signature = Some(sig);
