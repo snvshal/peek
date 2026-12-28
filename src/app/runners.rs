@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::git;
 use crate::state::{
     AppState, FilePrompt, GitCategory, Mode, PREVIEW_MIN_WIDTH, PreviewTarget, SearchMode,
-    SearchResult, ViewDiffState, compute_view_signature,
+    SearchResult, ViewDiffState, ViewSignature, compute_preview_signature, compute_view_signature,
 };
 use crate::viewer;
 
@@ -639,6 +639,8 @@ struct PreviewResponse {
     is_binary: bool,
     truncated: bool,
     error: Option<String>,
+    signature: ViewSignature,
+    git_meta: Option<git::GitMetaPaths>,
 }
 
 pub(super) struct PreviewRunner {
@@ -648,6 +650,8 @@ pub(super) struct PreviewRunner {
     cancel: Option<Arc<AtomicBool>>,
     debounce_deadline: Option<Instant>,
     pending_target: Option<PreviewTarget>,
+    in_flight: bool,
+    last_poll: Instant,
 }
 
 impl PreviewRunner {
@@ -660,6 +664,8 @@ impl PreviewRunner {
             cancel: None,
             debounce_deadline: None,
             pending_target: None,
+            in_flight: false,
+            last_poll: Instant::now(),
         }
     }
 
@@ -667,6 +673,7 @@ impl PreviewRunner {
         self.generation = self.generation.wrapping_add(1);
         self.debounce_deadline = None;
         self.pending_target = None;
+        self.in_flight = false;
         if let Some(flag) = self.cancel.take() {
             flag.store(true, Ordering::Relaxed);
         }
@@ -682,6 +689,8 @@ impl PreviewRunner {
             self.cancel_pending();
             if state.preview.loading {
                 state.preview.target = None;
+                state.preview.signature = None;
+                state.preview.git_meta = None;
                 state.preview.loading = false;
             }
             return;
@@ -699,6 +708,8 @@ impl PreviewRunner {
             state.preview.max_scroll = 0;
             state.preview.hscroll = 0;
             state.preview.max_hscroll = 0;
+            state.preview.signature = None;
+            state.preview.git_meta = None;
             match desired {
                 Some(target) => {
                     state.preview.title = match &target {
@@ -711,6 +722,7 @@ impl PreviewRunner {
                     state.preview.loading = true;
                     self.pending_target = Some(target);
                     self.debounce_deadline = Some(Instant::now() + PREVIEW_DEBOUNCE);
+                    self.last_poll = Instant::now();
                 }
                 None => {
                     state.preview.focused = false;
@@ -719,17 +731,46 @@ impl PreviewRunner {
                     state.preview.loading = false;
                 }
             }
+            return;
+        }
+
+        // Silent live reload when the open preview's file or git refs/index change on disk.
+        if !state.preview.loading
+            && !self.in_flight
+            && self.pending_target.is_none()
+            && self.last_poll.elapsed() >= VIEW_POLL_INTERVAL
+            && let Some(target) = state.preview.target.clone()
+        {
+            self.last_poll = Instant::now();
+            let sig = compute_preview_signature(&target, state.preview.git_meta.as_ref());
+            if state.preview.signature.as_ref() != Some(&sig) {
+                // Re-resolve git_meta if HEAD itself changed (e.g. switched branches).
+                let head_changed = state
+                    .preview
+                    .signature
+                    .as_ref()
+                    .is_some_and(|prev| prev.head != sig.head);
+                let reuse_meta = (!head_changed)
+                    .then(|| state.preview.git_meta.clone())
+                    .flatten();
+                self.dispatch(target, reuse_meta);
+            }
         }
     }
 
-    pub(super) fn dispatch(&mut self, target: PreviewTarget) {
+    pub(super) fn dispatch(
+        &mut self,
+        target: PreviewTarget,
+        existing_git_meta: Option<git::GitMetaPaths>,
+    ) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(Arc::clone(&cancel));
+        self.in_flight = true;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let resp = load_preview_target(generation, target, &cancel);
+            let resp = load_preview_target(generation, target, existing_git_meta, &cancel);
             if !cancel.load(Ordering::Relaxed) {
                 let _ = tx.send(resp);
             }
@@ -740,18 +781,27 @@ impl PreviewRunner {
         if self.debounce_deadline.is_some_and(|d| Instant::now() >= d) {
             self.debounce_deadline = None;
             if let Some(target) = self.pending_target.take() {
-                self.dispatch(target);
+                self.dispatch(target, None);
             }
         }
         while let Ok(resp) = self.rx.try_recv() {
             if resp.generation == self.generation && state.preview.open {
+                self.in_flight = false;
                 self.cancel = None;
+                let had_error = resp.error.is_some();
                 state.preview.content = resp.content;
                 state.preview.is_diff = resp.is_diff;
                 state.preview.is_binary = resp.is_binary;
                 state.preview.truncated = resp.truncated;
                 state.preview.error = resp.error;
                 state.preview.loading = false;
+                if resp.git_meta.is_some() {
+                    state.preview.git_meta = resp.git_meta;
+                }
+                // Commit signature only after a successful load so transient errors retry.
+                if !had_error {
+                    state.preview.signature = Some(resp.signature);
+                }
             }
         }
     }
@@ -760,36 +810,46 @@ impl PreviewRunner {
 fn load_preview_target(
     generation: u64,
     target: PreviewTarget,
+    existing_git_meta: Option<git::GitMetaPaths>,
     cancel: &AtomicBool,
 ) -> PreviewResponse {
-    match target {
-        PreviewTarget::File(path) => match viewer::load_file(&path) {
-            Ok(loaded) => PreviewResponse {
-                generation,
-                content: loaded.content,
-                is_diff: false,
-                is_binary: loaded.is_binary,
-                truncated: loaded.truncated,
-                error: None,
-            },
-            Err(e) => PreviewResponse {
-                generation,
-                content: String::new(),
-                is_diff: false,
-                is_binary: false,
-                truncated: false,
-                error: Some(format!("Cannot read file: {}", e)),
-            },
-        },
+    match &target {
+        PreviewTarget::File(path) => {
+            let signature = compute_preview_signature(&target, None);
+            match viewer::load_file(path) {
+                Ok(loaded) => PreviewResponse {
+                    generation,
+                    content: loaded.content,
+                    is_diff: false,
+                    is_binary: loaded.is_binary,
+                    truncated: loaded.truncated,
+                    error: None,
+                    signature,
+                    git_meta: None,
+                },
+                Err(e) => PreviewResponse {
+                    generation,
+                    content: String::new(),
+                    is_diff: false,
+                    is_binary: false,
+                    truncated: false,
+                    error: Some(format!("Cannot read file: {}", e)),
+                    signature,
+                    git_meta: None,
+                },
+            }
+        }
         PreviewTarget::GitDiff {
             dir,
             path,
             category,
         } => {
+            let git_meta = existing_git_meta.or_else(|| git::metadata_paths(dir));
+            let signature = compute_preview_signature(&target, git_meta.as_ref());
             let (content, truncated) = match category {
-                GitCategory::Staged => git::diff_staged(&dir, &path, Some(cancel)),
-                GitCategory::Unstaged => git::diff_unstaged(&dir, &path, Some(cancel)),
-                GitCategory::Untracked => git::diff_untracked(&dir, &path, Some(cancel)),
+                GitCategory::Staged => git::diff_staged(dir, path, Some(cancel)),
+                GitCategory::Unstaged => git::diff_unstaged(dir, path, Some(cancel)),
+                GitCategory::Untracked => git::diff_untracked(dir, path, Some(cancel)),
                 GitCategory::Header => (String::new(), false),
             };
             PreviewResponse {
@@ -799,6 +859,8 @@ fn load_preview_target(
                 is_binary: false,
                 truncated,
                 error: None,
+                signature,
+                git_meta,
             }
         }
     }
@@ -896,4 +958,73 @@ pub(super) fn poll_view_live_update(
         },
     };
     view_runner.dispatch(job, Some(sig));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PreviewRunner;
+    use crate::state::{AppState, FileEntry, PREVIEW_MIN_WIDTH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn preview_runner_live_reloads_and_preserves_scroll() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("peek_preview_live_test_{}", nanos));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("hello.txt");
+        std::fs::write(&file, "version-one\nline2\nline3\n").unwrap();
+
+        let mut state = AppState::new(dir.clone());
+        state.entries = vec![FileEntry {
+            name: "hello.txt".to_string(),
+            path: file.clone(),
+            depth: 0,
+            is_expanded: false,
+            is_dir: false,
+            is_symlink: false,
+            is_executable: false,
+            is_hidden: false,
+            git_ignored: false,
+            size: 24,
+        }];
+        state.preview.open = true;
+
+        let mut runner = PreviewRunner::new();
+        runner.sync(&mut state, PREVIEW_MIN_WIDTH);
+        runner.debounce_deadline = Some(Instant::now() - Duration::from_millis(1));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.preview.loading && Instant::now() < deadline {
+            runner.poll(&mut state);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state.preview.content, "version-one\nline2\nline3\n");
+        assert!(state.preview.signature.is_some());
+
+        // Simulate user scrolled in preview, then external change on disk.
+        state.preview.scroll = 1;
+        state.preview.hscroll = 2;
+        std::fs::write(&file, "version-two-live\nline2\nline3\n").unwrap();
+        runner.last_poll = Instant::now() - Duration::from_secs(1);
+        runner.sync(&mut state, PREVIEW_MIN_WIDTH);
+        assert!(
+            !state.preview.loading,
+            "live reload should not flash loading state"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.preview.content != "version-two-live\nline2\nline3\n"
+            && Instant::now() < deadline
+        {
+            runner.poll(&mut state);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state.preview.content, "version-two-live\nline2\nline3\n");
+        assert_eq!(state.preview.scroll, 1);
+        assert_eq!(state.preview.hscroll, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

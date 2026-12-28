@@ -121,6 +121,8 @@ pub struct ViewSignature {
     pub file: Option<(SystemTime, u64)>,
     pub index: Option<(SystemTime, u64)>,
     pub head: Option<(SystemTime, u64)>,
+    pub branch_ref: Option<(SystemTime, u64)>,
+    pub packed_refs: Option<(SystemTime, u64)>,
 }
 
 fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
@@ -128,21 +130,41 @@ fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
-pub(crate) fn compute_view_signature(state: &AppState) -> ViewSignature {
-    let track_git = state.view_from_git || state.view_diff_state != ViewDiffState::Normal;
-    let (index, head) = if track_git {
-        state
-            .view_git_meta
-            .as_ref()
-            .map(|(idx, hd)| (file_stamp(idx), file_stamp(hd)))
-            .unwrap_or((None, None))
-    } else {
-        (None, None)
+fn signature_with_git_meta(
+    file_path: &Path,
+    meta: Option<&crate::git::GitMetaPaths>,
+) -> ViewSignature {
+    let (index, head, branch_ref, packed_refs) = match meta {
+        Some(m) => (
+            file_stamp(&m.index),
+            file_stamp(&m.head),
+            m.branch_ref.as_deref().and_then(file_stamp),
+            file_stamp(&m.packed_refs),
+        ),
+        None => (None, None, None, None),
     };
     ViewSignature {
-        file: file_stamp(&state.view_path),
+        file: file_stamp(file_path),
         index,
         head,
+        branch_ref,
+        packed_refs,
+    }
+}
+
+pub(crate) fn compute_view_signature(state: &AppState) -> ViewSignature {
+    let track_git = state.view_from_git || state.view_diff_state != ViewDiffState::Normal;
+    let meta = track_git.then_some(state.view_git_meta.as_ref()).flatten();
+    signature_with_git_meta(&state.view_path, meta)
+}
+
+pub(crate) fn compute_preview_signature(
+    target: &PreviewTarget,
+    git_meta: Option<&crate::git::GitMetaPaths>,
+) -> ViewSignature {
+    match target {
+        PreviewTarget::File(path) => signature_with_git_meta(path, None),
+        PreviewTarget::GitDiff { path, .. } => signature_with_git_meta(path, git_meta),
     }
 }
 
@@ -174,6 +196,8 @@ pub struct PreviewState {
     pub truncated: bool,
     pub loading: bool,
     pub error: Option<String>,
+    pub signature: Option<ViewSignature>,
+    pub git_meta: Option<crate::git::GitMetaPaths>,
 }
 
 pub struct AppState {
@@ -198,7 +222,7 @@ pub struct AppState {
     pub view_line_count: usize,
     pub view_update_notice: Option<(String, Instant)>,
     pub view_signature: Option<ViewSignature>,
-    pub view_git_meta: Option<(PathBuf, PathBuf)>,
+    pub view_git_meta: Option<crate::git::GitMetaPaths>,
     pub search_mode: SearchMode,
     pub search_query: String,
     pub search_cursor: usize,
@@ -478,6 +502,8 @@ impl AppState {
 
     pub fn invalidate_preview(&mut self) {
         self.preview.target = None;
+        self.preview.signature = None;
+        self.preview.git_meta = None;
     }
 
     pub fn preview_scroll_up(&mut self, step: usize) {

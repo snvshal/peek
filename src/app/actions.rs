@@ -313,6 +313,7 @@ pub(super) fn apply_file_prompt(state: &mut AppState) {
 
     match result {
         Ok(select_path) => {
+            state.browse_git_marks_dir = None;
             if let Err(e) = state.refresh() {
                 state.error_message = Some(format!("Refresh failed: {}", e));
                 return;
@@ -477,6 +478,8 @@ pub(super) fn edit_file(
     } else if let Some(e) = refresh_err {
         state.error_message = Some(format!("Refresh failed: {}", e));
     }
+    state.invalidate_preview();
+    state.browse_git_marks_dir = None;
 
     Ok(())
 }

@@ -142,7 +142,7 @@ Press `g` in browse mode to open git status. Files are grouped as
 - `e` is disabled in git status and combined diff views.
 - `Esc` returns from a diff view to the git status list.
 
-The current branch name is shown in the path bar and git headers. In Browse mode, gitignored entries are dimmed (`git check-ignore`), and staged/unstaged/untracked entries (plus parent folders) are tinted in the background.
+The current branch name is shown in the path bar and git headers. In Browse mode, gitignored entries are dimmed (`git check-ignore`), and staged/unstaged/untracked entries (plus parent folders) have their names colored green/amber/lavender (updated in a background thread).
 
 ## Development
 

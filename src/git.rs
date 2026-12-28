@@ -118,9 +118,34 @@ pub(crate) fn read_status(
     })
 }
 
-pub(crate) fn metadata_paths(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitMetaPaths {
+    pub index: PathBuf,
+    pub head: PathBuf,
+    pub branch_ref: Option<PathBuf>,
+    pub packed_refs: PathBuf,
+}
+
+fn resolve_git_path(dir: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        dir.join(p)
+    }
+}
+
+pub(crate) fn metadata_paths(dir: &Path) -> Option<GitMetaPaths> {
     let output = Command::new("git")
-        .args(["rev-parse", "--git-path", "index", "--git-path", "HEAD"])
+        .args([
+            "rev-parse",
+            "--git-path",
+            "index",
+            "--git-path",
+            "HEAD",
+            "--git-path",
+            "packed-refs",
+        ])
         .current_dir(dir)
         .stdin(Stdio::null())
         .output()
@@ -130,17 +155,36 @@ pub(crate) fn metadata_paths(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut lines = stdout.lines().filter(|l| !l.is_empty());
-    let index_raw = lines.next()?;
-    let head_raw = lines.next()?;
-    let resolve = |raw: &str| {
-        let p = Path::new(raw);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            dir.join(p)
-        }
-    };
-    Some((resolve(index_raw), resolve(head_raw)))
+    let index = resolve_git_path(dir, lines.next()?);
+    let head = resolve_git_path(dir, lines.next()?);
+    let packed_refs = resolve_git_path(dir, lines.next()?);
+
+    // If HEAD is symbolic (normal branch), also resolve its ref file (worktree-safe).
+    let branch_ref = std::fs::read_to_string(&head)
+        .ok()
+        .and_then(|s| s.trim().strip_prefix("ref: ").map(str::to_string))
+        .and_then(|ref_name| {
+            let ref_out = Command::new("git")
+                .args(["rev-parse", "--git-path", &ref_name])
+                .current_dir(dir)
+                .stdin(Stdio::null())
+                .output()
+                .ok()?;
+            if !ref_out.status.success() {
+                return None;
+            }
+            let raw = String::from_utf8_lossy(&ref_out.stdout);
+            raw.lines()
+                .find(|l| !l.is_empty())
+                .map(|r| resolve_git_path(dir, r))
+        });
+
+    Some(GitMetaPaths {
+        index,
+        head,
+        branch_ref,
+        packed_refs,
+    })
 }
 
 pub(crate) fn ignored_paths(dir: &Path, entries: &[(PathBuf, bool)]) -> HashSet<PathBuf> {
@@ -830,16 +874,21 @@ RM both -> arrow.txt\0orig.txt\0\
         run_git(&main_repo, &["add", "file.txt"]);
         run_git(&main_repo, &["commit", "-m", "init"]);
 
-        // Nested subdirectory inside normal repo resolves to the repo's .git/index and .git/HEAD.
-        let (nested_idx, nested_head) = super::metadata_paths(&nested).unwrap();
+        // Nested subdirectory inside normal repo resolves to the repo's .git/index, HEAD, and branch ref.
+        let nested_meta = super::metadata_paths(&nested).unwrap();
         assert_eq!(
-            std::fs::canonicalize(&nested_idx).unwrap(),
+            std::fs::canonicalize(&nested_meta.index).unwrap(),
             std::fs::canonicalize(main_repo.join(".git").join("index")).unwrap()
         );
         assert_eq!(
-            std::fs::canonicalize(&nested_head).unwrap(),
+            std::fs::canonicalize(&nested_meta.head).unwrap(),
             std::fs::canonicalize(main_repo.join(".git").join("HEAD")).unwrap()
         );
+        let nested_ref = nested_meta
+            .branch_ref
+            .as_ref()
+            .expect("expected branch ref for normal branch");
+        assert!(nested_ref.is_file(), "branch ref missing: {:?}", nested_ref);
 
         // Linked worktree has a `.git` file pointing into `.git/worktrees/<name>`.
         run_git(
@@ -853,12 +902,25 @@ RM both -> arrow.txt\0orig.txt\0\
             ],
         );
         assert!(worktree_dir.join(".git").is_file());
-        let (wt_idx, wt_head) = super::metadata_paths(&worktree_dir).unwrap();
-        assert!(wt_idx.is_file(), "worktree index missing: {:?}", wt_idx);
-        assert!(wt_head.is_file(), "worktree HEAD missing: {:?}", wt_head);
+        let wt_meta = super::metadata_paths(&worktree_dir).unwrap();
+        assert!(
+            wt_meta.index.is_file(),
+            "worktree index missing: {:?}",
+            wt_meta.index
+        );
+        assert!(
+            wt_meta.head.is_file(),
+            "worktree HEAD missing: {:?}",
+            wt_meta.head
+        );
+        assert!(
+            wt_meta.branch_ref.as_ref().is_some_and(|p| p.is_file()),
+            "worktree branch ref missing: {:?}",
+            wt_meta.branch_ref
+        );
         assert_ne!(
-            std::fs::canonicalize(&wt_idx).unwrap(),
-            std::fs::canonicalize(&nested_idx).unwrap()
+            std::fs::canonicalize(&wt_meta.index).unwrap(),
+            std::fs::canonicalize(&nested_meta.index).unwrap()
         );
 
         let _ = std::fs::remove_dir_all(&worktree_dir);
