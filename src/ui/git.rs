@@ -24,9 +24,12 @@ use super::{
 pub(super) fn render_git_status(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
     let is_commit_prompt = matches!(state.file_prompt, FilePrompt::GitCommit { .. });
+    let is_confirm_discard = matches!(state.file_prompt, FilePrompt::ConfirmDiscard { .. });
     let show_preview = state.preview.open && area.width >= PREVIEW_MIN_WIDTH;
     let shortcuts: Vec<(&str, &str)> = if is_commit_prompt {
         vec![("Enter", "Commit"), ("Esc", "Cancel")]
+    } else if is_confirm_discard {
+        vec![("y", "Discard"), ("n/Esc", "Cancel")]
     } else if state.git_entries.is_empty() {
         vec![("h", "Log"), ("g/Esc", "Back")]
     } else {
@@ -58,8 +61,11 @@ pub(super) fn render_git_status(frame: &mut Frame, state: &mut AppState) {
             }
             base
         };
+        s.push(("s", stage_label));
+        if selected.is_some_and(|e| !e.is_header && e.category == GitCategory::Unstaged) {
+            s.push(("u", "Discard"));
+        }
         s.extend([
-            ("s", stage_label),
             ("Space", space_label),
             ("c", "Commit"),
             ("h", "Log"),
@@ -141,7 +147,8 @@ pub(super) fn render_git_status(frame: &mut Frame, state: &mut AppState) {
 
     let has_top_bar = is_commit_prompt && inner.height >= 3;
     let min_height_for_bottom = if has_top_bar { 4 } else { 2 };
-    let show_notice_bar = (state.error_message.is_some()
+    let show_notice_bar = (is_confirm_discard
+        || state.error_message.is_some()
         || state.status_notice.is_some()
         || state.git_status_truncated)
         && inner.height >= min_height_for_bottom;
@@ -339,7 +346,16 @@ pub(super) fn render_git_status(frame: &mut Frame, state: &mut AppState) {
 
     if show_notice_bar && cidx < chunks.len() {
         let bar_area = chunks[cidx];
-        let (text, fg) = if let Some(err) = &state.error_message {
+        let (text, fg) = if let FilePrompt::ConfirmDiscard { display_path, .. } = &state.file_prompt
+        {
+            (
+                format!(
+                    " Discard unstaged changes in \"{}\"?  [y] Discard   [n/Esc] Cancel",
+                    display_path
+                ),
+                theme::ERROR,
+            )
+        } else if let Some(err) = &state.error_message {
             (format!(" ! {}", err), theme::ERROR)
         } else if let Some((notice, _)) = &state.status_notice {
             (format!(" ✓ {}", notice), theme::ACCENT)

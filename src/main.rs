@@ -59,6 +59,7 @@ fn main() -> io::Result<()> {
             println!("  .                 Toggle OS-hidden files/folders (Win/macOS)");
             println!("  g                 Git status / cycle diffs");
             println!("  s                 Stage or unstage file/group (Git mode)");
+            println!("  u                 Discard unstaged changes with confirm (Git mode)");
             println!("  c                 Commit staged changes (Git mode)");
             println!("  h                 View recent commit log (Git mode)");
             println!("  r                 Refresh Git status (auto-refreshes every 2s)");

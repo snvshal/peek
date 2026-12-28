@@ -511,6 +511,15 @@ pub(crate) fn unstage_paths(dir: &Path, paths: &[PathBuf]) -> Result<(), String>
     run_paths(dir, &["reset", "HEAD", "--"], paths)
 }
 
+pub(crate) fn discard_unstaged(dir: &Path, path: &Path) -> Result<(), String> {
+    let target = [path.to_path_buf()];
+    // Prefer `git restore`; fall back to `git checkout` for older git versions.
+    if run_paths(dir, &["restore", "--"], &target).is_ok() {
+        return Ok(());
+    }
+    run_paths(dir, &["checkout", "--"], &target)
+}
+
 pub(crate) fn get_file_git_status(
     current_path: &Path,
     file_path: &Path,
@@ -1116,6 +1125,48 @@ RM both -> arrow.txt\0orig.txt\0\
         assert_eq!(staged.len(), 1);
         assert_eq!(staged[0].display_path, "*.txt");
         assert_eq!(untracked.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_unstaged_restores_file_without_touching_staged_or_other_files() {
+        let dir = temp_repo("discard_unstaged");
+        std::fs::create_dir_all(&dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .expect("git must be installed");
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "base-a\n").unwrap();
+        std::fs::write(&b, "base-b\n").unwrap();
+        run_git(&["add", "a.txt", "b.txt"]);
+        run_git(&["commit", "-m", "init"]);
+
+        // Stage a change in a.txt, then add an unstaged change on top; also modify b.txt.
+        std::fs::write(&a, "staged-a\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        std::fs::write(&a, "unstaged-a\n").unwrap();
+        std::fs::write(&b, "unstaged-b\n").unwrap();
+
+        super::discard_unstaged(&dir, &a).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&a).unwrap().replace("\r\n", "\n"),
+            "staged-a\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&b).unwrap().replace("\r\n", "\n"),
+            "unstaged-b\n"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

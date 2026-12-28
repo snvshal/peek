@@ -297,6 +297,28 @@ pub(super) fn apply_file_prompt(state: &mut AppState) {
             }
             return;
         }
+        FilePrompt::ConfirmDiscard { path, display_path } => {
+            match git::discard_unstaged(&state.current_path, &path) {
+                Ok(()) => {
+                    state.error_message = None;
+                    if let Err(e) = state.refresh_git_preserving_selection() {
+                        state.error_message = Some(e.to_string());
+                    } else {
+                        let label = theme::truncate_left(&display_path, 48);
+                        state.status_notice = Some((
+                            format!("Discarded: {}", label),
+                            Instant::now() + Duration::from_secs(2),
+                        ));
+                    }
+                    state.invalidate_preview();
+                    state.browse_git_marks_dir = None;
+                }
+                Err(e) => {
+                    state.error_message = Some(e);
+                }
+            }
+            return;
+        }
         FilePrompt::NewFile {
             base_dir, input, ..
         } => {

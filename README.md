@@ -90,6 +90,7 @@ peek --version          # show version
 | `.`                   | Toggle OS-hidden (Win/macOS) | —                          | —                         | —                     |
 | `g`                   | Enter git status           | Cycle diffs / show file      | —                         | Exit to browse        |
 | `s`                   | —                          | —                            | —                         | Stage / unstage file or group |
+| `u`                   | —                          | —                            | —                         | Discard unstaged file (confirm) |
 | `c`                   | —                          | —                            | —                         | Commit staged changes (`-m`) |
 | `h`                   | —                          | —                            | —                         | View recent commit log       |
 | `Ctrl+G` (`:` in View) | —                         | Go to line number            | Go to `[line][:col]`      | —                     |

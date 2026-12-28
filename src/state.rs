@@ -65,6 +65,10 @@ pub enum FilePrompt {
         name: String,
         is_dir: bool,
     },
+    ConfirmDiscard {
+        path: PathBuf,
+        display_path: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -359,7 +363,9 @@ impl AppState {
         match &self.file_prompt {
             FilePrompt::None => PromptMode::None,
             FilePrompt::ActionMenu => PromptMode::Actions,
-            FilePrompt::ConfirmDelete { .. } => PromptMode::Confirm,
+            FilePrompt::ConfirmDelete { .. } | FilePrompt::ConfirmDiscard { .. } => {
+                PromptMode::Confirm
+            }
             FilePrompt::NewFile { .. }
             | FilePrompt::NewDir { .. }
             | FilePrompt::Rename { .. }

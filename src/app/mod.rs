@@ -769,6 +769,11 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     continue;
                 }
                 if !matches!(state.file_prompt, FilePrompt::None) {
+                    if matches!(state.file_prompt, FilePrompt::ConfirmDiscard { .. }) {
+                        git_runner.cancel_pending();
+                        git_runner.reset_interval();
+                        last_git_refresh = Instant::now();
+                    }
                     apply_file_prompt(&mut state);
                     continue;
                 }
@@ -997,6 +1002,26 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     handle_git_toggle_stage(&mut state);
                     state.invalidate_preview();
                     last_git_refresh = Instant::now();
+                }
+            }
+            Action::GitDiscard => {
+                if state.mode == Mode::GitStatus {
+                    match state.git_entries.get(state.git_selected).cloned() {
+                        Some(entry)
+                            if !entry.is_header
+                                && entry.category == crate::state::GitCategory::Unstaged =>
+                        {
+                            state.error_message = None;
+                            state.file_prompt = FilePrompt::ConfirmDiscard {
+                                path: entry.path,
+                                display_path: entry.display_path,
+                            };
+                        }
+                        _ => {
+                            state.error_message =
+                                Some("Select an unstaged file to discard".to_string());
+                        }
+                    }
                 }
             }
             Action::GitRefresh => {
