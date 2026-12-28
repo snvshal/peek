@@ -437,11 +437,19 @@ fn execute_view_refresh_job(job: ViewRefreshJob, cancel: &AtomicBool) -> Option<
                 ViewDiffState::Untracked => git::diff_untracked(&dir, &path, Some(cancel)),
                 ViewDiffState::Normal => return None,
             };
+            let git_flags = git::get_file_git_status(&dir, &path, Some(cancel));
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
             let lc = content.lines().count();
-            Some((content, truncated, false, lc, "Diff updated", None))
+            Some((
+                content,
+                truncated,
+                false,
+                lc,
+                "Diff updated",
+                Some(git_flags),
+            ))
         }
     }
 }
@@ -532,29 +540,49 @@ impl ViewRefreshRunner {
             if resp.generation == self.generation {
                 self.in_flight = false;
                 self.cancel = None;
-                if let Some((content, truncated, is_binary, line_count, notice, git_flags)) =
-                    resp.payload
-                    && state.mode == Mode::View
+                if state.mode == Mode::View
                     && !state.goto_line_active
                     && state.file_prompt == FilePrompt::None
                 {
-                    // Commit the signature/meta only after the reload succeeds so transient
-                    // failures (e.g. unreadable file during atomic rename) retry automatically.
-                    if let Some(meta) = resp.git_meta {
-                        state.view_git_meta = Some(meta);
+                    if let Some((content, truncated, is_binary, line_count, notice, git_flags)) =
+                        resp.payload
+                    {
+                        // Commit the signature/meta only after the reload succeeds so transient
+                        // failures (e.g. unreadable file during atomic rename) retry automatically.
+                        if let Some(meta) = resp.git_meta {
+                            state.view_git_meta = Some(meta);
+                        }
+                        if let Some(branch) = resp.branch {
+                            state.git_branch = Some(branch);
+                        }
+                        if let Some(sig) = resp.signature {
+                            state.view_signature = Some(sig);
+                        }
+                        if let Some((has_staged, has_unstaged, is_untracked)) = git_flags {
+                            state.view_has_staged = has_staged;
+                            state.view_has_unstaged = has_unstaged;
+                            state.view_is_untracked = is_untracked;
+                        }
+                        if state.view_loading {
+                            state.view_loading = false;
+                            state.view_content = content;
+                            state.view_truncated = truncated;
+                            state.view_is_binary = is_binary;
+                            state.view_line_count = line_count;
+                            state.view_scroll = 0;
+                            state.view_max_scroll = 0;
+                            state.view_hscroll = 0;
+                            state.view_max_hscroll = 0;
+                        } else {
+                            apply_view_reload(
+                                state, content, truncated, is_binary, line_count, notice,
+                            );
+                        }
+                    } else if state.view_loading {
+                        state.view_loading = false;
+                        state.view_content = "Failed to load Git output".to_string();
+                        state.view_line_count = 1;
                     }
-                    if let Some(branch) = resp.branch {
-                        state.git_branch = Some(branch);
-                    }
-                    if let Some(sig) = resp.signature {
-                        state.view_signature = Some(sig);
-                    }
-                    if let Some((has_staged, has_unstaged, is_untracked)) = git_flags {
-                        state.view_has_staged = has_staged;
-                        state.view_has_unstaged = has_unstaged;
-                        state.view_is_untracked = is_untracked;
-                    }
-                    apply_view_reload(state, content, truncated, is_binary, line_count, notice);
                 }
             }
         }
@@ -941,7 +969,12 @@ pub(super) fn poll_view_live_update(
     }
 
     if state.mode != Mode::View || state.goto_line_active || state.file_prompt != FilePrompt::None {
-        view_runner.cancel_pending();
+        if !state.view_loading || state.mode != Mode::View {
+            view_runner.cancel_pending();
+        }
+        return;
+    }
+    if state.view_loading {
         return;
     }
 

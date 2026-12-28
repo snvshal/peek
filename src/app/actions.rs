@@ -15,6 +15,8 @@ use crate::git;
 use crate::state::{AppState, FilePrompt, Mode, ViewDiffState};
 use crate::viewer;
 
+use super::runners::{ViewRefreshJob, ViewRefreshRunner};
+
 pub(super) fn open_entry(state: &mut AppState, filepath: PathBuf) -> io::Result<()> {
     if filepath.is_dir() {
         state.enter_directory_path(filepath);
@@ -58,97 +60,73 @@ pub(super) fn handle_open(state: &mut AppState) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn handle_git_open(state: &mut AppState) -> io::Result<()> {
+pub(super) fn handle_git_open(
+    state: &mut AppState,
+    view_runner: &mut ViewRefreshRunner,
+) -> io::Result<()> {
     if state.git_entries.is_empty() {
         return Ok(());
     }
     let entry = state.git_entries[state.git_selected].clone();
     if entry.is_header {
-        let section = entry.display_path.as_str();
-        let (content, truncated, diff_state, file_status) = match section {
-            "Staged Changes" => match git::diff_all(&state.current_path, section, None) {
-                Ok((c, t)) => (c, t, ViewDiffState::Staged, "Staged (All)"),
-                Err(e) => {
-                    state.error_message = Some(e);
-                    return Ok(());
-                }
-            },
-            "Unstaged Changes" => match git::diff_all(&state.current_path, section, None) {
-                Ok((c, t)) => (c, t, ViewDiffState::Unstaged, "Unstaged (All)"),
-                Err(e) => {
-                    state.error_message = Some(e);
-                    return Ok(());
-                }
-            },
-            "Untracked Files" => {
-                let paths = match state.git_paths_for_section("Untracked Files") {
-                    Ok(p) => p,
-                    Err(e) => {
-                        state.error_message = Some(e.to_string());
-                        return Ok(());
-                    }
-                };
-                let (raw_diff, truncated) =
-                    git::collect_combined_untracked_diff(&state.current_path, &paths, None);
-                let content = if raw_diff.is_empty() {
-                    "No untracked files in Git for this repository".to_string()
-                } else {
-                    raw_diff
-                };
-                (
-                    content,
-                    truncated,
-                    ViewDiffState::Untracked,
-                    "Untracked (All)",
-                )
-            }
+        let (diff_state, file_status) = match entry.display_path.as_str() {
+            "Staged Changes" => (ViewDiffState::Staged, "Staged (All)"),
+            "Unstaged Changes" => (ViewDiffState::Unstaged, "Unstaged (All)"),
+            "Untracked Files" => (ViewDiffState::Untracked, "Untracked (All)"),
             _ => return Ok(()),
         };
         state.enter_view(
             state.root_path.clone(),
-            content,
+            "Loading…".to_string(),
             diff_state,
             true,
             Some(file_status.to_string()),
-            truncated,
+            false,
+        );
+        state.view_loading = true;
+        view_runner.cancel_pending();
+        view_runner.dispatch(
+            ViewRefreshJob::CombinedDiff {
+                dir: state.current_path.clone(),
+                diff_state,
+            },
+            None,
+            None,
         );
         return Ok(());
     }
 
-    let path = &entry.path;
+    let path = entry.path;
     if entry.category == crate::state::GitCategory::Untracked && path.is_dir() {
         state.error_message = Some("Cannot diff an untracked directory directly".to_string());
         return Ok(());
     }
-    let (diff_str, truncated, diff_state, file_status) = match entry.category {
-        crate::state::GitCategory::Staged => {
-            let (c, t) = git::diff_staged(&state.current_path, path, None);
-            (c, t, ViewDiffState::Staged, "Staged")
-        }
-        crate::state::GitCategory::Unstaged => {
-            let (c, t) = git::diff_unstaged(&state.current_path, path, None);
-            (c, t, ViewDiffState::Unstaged, "Unstaged")
-        }
-        crate::state::GitCategory::Untracked => {
-            let (c, t) = git::diff_untracked(&state.current_path, path, None);
-            (c, t, ViewDiffState::Untracked, "Untracked")
-        }
+    let (diff_state, file_status) = match entry.category {
+        crate::state::GitCategory::Staged => (ViewDiffState::Staged, "Staged"),
+        crate::state::GitCategory::Unstaged => (ViewDiffState::Unstaged, "Unstaged"),
+        crate::state::GitCategory::Untracked => (ViewDiffState::Untracked, "Untracked"),
         _ => return Ok(()),
     };
-    let (has_staged, has_unstaged, is_untracked) =
-        git::get_file_git_status(&state.current_path, path, None);
+    let dir = state.current_path.clone();
     state.enter_view(
         path.clone(),
-        diff_str,
+        "Loading…".to_string(),
         diff_state,
         true,
         Some(file_status.to_string()),
-        truncated,
+        false,
     );
-    state.view_has_staged = has_staged;
-    state.view_has_unstaged = has_unstaged;
-    state.view_is_untracked = is_untracked;
-    state.refresh_view_signature();
+    state.view_loading = true;
+    view_runner.cancel_pending();
+    view_runner.dispatch(
+        ViewRefreshJob::SingleDiff {
+            dir: dir.clone(),
+            path: path.clone(),
+            diff_state,
+        },
+        None,
+        Some((dir, path)),
+    );
     Ok(())
 }
 
@@ -159,22 +137,19 @@ pub(super) fn is_readonly_git_view(state: &AppState) -> bool {
         .is_some_and(|s| s.ends_with("(All)") || s == "Log")
 }
 
-pub(super) fn handle_git_log(state: &mut AppState) {
-    match git::log(&state.current_path, None) {
-        Ok((content, truncated)) => {
-            state.enter_view(
-                PathBuf::from("git log"),
-                content,
-                ViewDiffState::Normal,
-                true,
-                Some("Log".to_string()),
-                truncated,
-            );
-        }
-        Err(e) => {
-            state.error_message = Some(e);
-        }
-    }
+pub(super) fn handle_git_log(state: &mut AppState, view_runner: &mut ViewRefreshRunner) {
+    let dir = state.current_path.clone();
+    state.enter_view(
+        PathBuf::from("git log"),
+        "Loading…".to_string(),
+        ViewDiffState::Normal,
+        true,
+        Some("Log".to_string()),
+        false,
+    );
+    state.view_loading = true;
+    view_runner.cancel_pending();
+    view_runner.dispatch(ViewRefreshJob::Log { dir }, None, None);
 }
 
 pub(super) fn handle_git_toggle_stage(state: &mut AppState) {

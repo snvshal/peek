@@ -222,6 +222,7 @@ pub struct AppState {
     pub view_truncated: bool,
     pub view_line_count: usize,
     pub view_update_notice: Option<(String, Instant)>,
+    pub view_loading: bool,
     pub view_signature: Option<ViewSignature>,
     pub view_git_meta: Option<crate::git::GitMetaPaths>,
     pub search_mode: SearchMode,
@@ -291,6 +292,7 @@ impl AppState {
             view_truncated: false,
             view_line_count: 0,
             view_update_notice: None,
+            view_loading: false,
             view_signature: None,
             view_git_meta: None,
             search_mode: SearchMode::Off,
@@ -634,6 +636,7 @@ impl AppState {
         self.view_is_binary = false;
         self.view_truncated = truncated;
         self.view_update_notice = None;
+        self.view_loading = false;
         self.view_signature = None;
         self.view_git_meta = None;
         self.error_message = None;

@@ -275,7 +275,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 }
             }
             Action::GoToLine => {
-                if state.mode == Mode::View && !state.view_is_binary {
+                if state.mode == Mode::View && !state.view_is_binary && !state.view_loading {
                     state.goto_line_active = true;
                     state.goto_line_query.clear();
                     state.goto_line_cursor = 0;
@@ -490,7 +490,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                             state.preview_pan_right(HORIZONTAL_PAN_STEP);
                         }
                     } else {
-                        handle_git_open(&mut state)?;
+                        handle_git_open(&mut state, &mut view_runner)?;
                     }
                 }
             }
@@ -724,7 +724,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     }
                     SearchMode::Off => match state.mode {
                         Mode::Browse => handle_open(&mut state)?,
-                        Mode::GitStatus => handle_git_open(&mut state)?,
+                        Mode::GitStatus => handle_git_open(&mut state, &mut view_runner)?,
                         _ => {}
                     },
                 }
@@ -1110,7 +1110,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             }
             Action::GitLog => {
                 if state.mode == Mode::GitStatus {
-                    handle_git_log(&mut state);
+                    handle_git_log(&mut state, &mut view_runner);
                 }
             }
             Action::None => {}
