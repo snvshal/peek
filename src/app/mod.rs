@@ -460,6 +460,11 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     }
                 }
             }
+            Action::PanLeft => {
+                if state.mode == Mode::View {
+                    state.view_pan_left(HORIZONTAL_PAN_STEP);
+                }
+            }
             Action::Right => {
                 if !matches!(state.file_prompt, FilePrompt::None) {
                     match &mut state.file_prompt {
@@ -1007,6 +1012,14 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             Action::GitDiscard => {
                 if state.mode == Mode::GitStatus {
                     match state.git_entries.get(state.git_selected).cloned() {
+                        Some(entry)
+                            if !entry.is_header
+                                && entry.category == crate::state::GitCategory::Unstaged
+                                && entry.status == "A" =>
+                        {
+                            state.error_message =
+                                Some("Cannot discard an intent-to-add file".to_string());
+                        }
                         Some(entry)
                             if !entry.is_header
                                 && entry.category == crate::state::GitCategory::Unstaged =>

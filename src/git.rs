@@ -511,20 +511,11 @@ pub(crate) fn unstage_paths(dir: &Path, paths: &[PathBuf]) -> Result<(), String>
     run_paths(dir, &["reset", "HEAD", "--"], paths)
 }
 
-pub(crate) fn discard_unstaged(dir: &Path, path: &Path) -> Result<(), String> {
-    let target = [path.to_path_buf()];
-    // Prefer `git restore`; fall back to `git checkout` for older git versions.
-    if run_paths(dir, &["restore", "--"], &target).is_ok() {
-        return Ok(());
-    }
-    run_paths(dir, &["checkout", "--"], &target)
-}
-
-pub(crate) fn get_file_git_status(
+fn file_porcelain_xy(
     current_path: &Path,
     file_path: &Path,
     cancel: Option<&AtomicBool>,
-) -> (bool, bool, bool) {
+) -> Option<(u8, u8)> {
     let mut cmd = Command::new("git");
     cmd.args([
         "--literal-pathspecs",
@@ -544,8 +535,29 @@ pub(crate) fn get_file_git_status(
             .split(|&b| b == 0)
             .find(|e| e.len() >= 4 && e[2] == b' ')
     {
-        let x = entry[0];
-        let y = entry[1];
+        return Some((entry[0], entry[1]));
+    }
+    None
+}
+
+pub(crate) fn discard_unstaged(dir: &Path, path: &Path) -> Result<(), String> {
+    if matches!(file_porcelain_xy(dir, path, None), Some((b' ', b'A'))) {
+        return Err("Cannot discard an intent-to-add file".to_string());
+    }
+    let target = [path.to_path_buf()];
+    // Prefer `git restore`; fall back to `git checkout` for older git versions.
+    if run_paths(dir, &["restore", "--"], &target).is_ok() {
+        return Ok(());
+    }
+    run_paths(dir, &["checkout", "--"], &target)
+}
+
+pub(crate) fn get_file_git_status(
+    current_path: &Path,
+    file_path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> (bool, bool, bool) {
+    if let Some((x, y)) = file_porcelain_xy(current_path, file_path, cancel) {
         if x == b'?' && y == b'?' {
             return (false, false, true);
         }
@@ -1166,6 +1178,16 @@ RM both -> arrow.txt\0orig.txt\0\
         assert_eq!(
             std::fs::read_to_string(&b).unwrap().replace("\r\n", "\n"),
             "unstaged-b\n"
+        );
+
+        // Intent-to-add (`git add -N`) must be refused so its contents aren't wiped.
+        let ita = dir.join("ita.txt");
+        std::fs::write(&ita, "keep-me\n").unwrap();
+        run_git(&["add", "-N", "ita.txt"]);
+        assert!(super::discard_unstaged(&dir, &ita).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&ita).unwrap().replace("\r\n", "\n"),
+            "keep-me\n"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

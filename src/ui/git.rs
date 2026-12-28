@@ -62,7 +62,9 @@ pub(super) fn render_git_status(frame: &mut Frame, state: &mut AppState) {
             base
         };
         s.push(("s", stage_label));
-        if selected.is_some_and(|e| !e.is_header && e.category == GitCategory::Unstaged) {
+        if selected
+            .is_some_and(|e| !e.is_header && e.category == GitCategory::Unstaged && e.status != "A")
+        {
             s.push(("u", "Discard"));
         }
         s.extend([
