@@ -77,7 +77,10 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
             state.prompt_mode(),
         )?;
 
-        if !matches!(action, Action::CollapseOrParent | Action::None) {
+        if !matches!(
+            action,
+            Action::CollapseOrParent | Action::Left | Action::None
+        ) {
             last_preview_left = None;
         }
 
@@ -146,18 +149,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         exit_edit_mode(&mut state, &mut view_runner);
                     }
                 } else if state.mode == Mode::View {
-                    view_runner.cancel_pending();
-                    state.goto_line_active = false;
-                    state.goto_line_query.clear();
-                    state.error_message = None;
-                    if state.view_from_git {
-                        state.mode = Mode::GitStatus;
-                        state.view_diff_state = ViewDiffState::Normal;
-                        last_git_refresh = Instant::now();
-                    } else {
-                        state.mode = Mode::Browse;
-                        state.view_diff_state = ViewDiffState::Normal;
-                    }
+                    exit_view_mode(&mut state, &mut view_runner, &mut last_git_refresh);
                 } else if state.mode == Mode::GitStatus {
                     if state.preview.open
                         && state.preview.focused
@@ -445,7 +437,19 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         buf.move_left();
                     }
                 } else if state.mode == Mode::View {
-                    state.view_pan_left(HORIZONTAL_PAN_STEP);
+                    let now = Instant::now();
+                    let is_held_repeat = last_preview_left
+                        .is_some_and(|t| now.duration_since(t) < PREVIEW_LEFT_GUARD);
+                    if !state.view_wrap && state.view_hscroll > 0 {
+                        state.view_pan_left(HORIZONTAL_PAN_STEP);
+                        last_preview_left = Some(now);
+                    } else if is_held_repeat {
+                        // Stop cleanly at column 0 while holding Left; require a fresh press to exit.
+                        last_preview_left = Some(now);
+                    } else {
+                        exit_view_mode(&mut state, &mut view_runner, &mut last_git_refresh);
+                        last_preview_left = None;
+                    }
                 }
             }
             Action::Right => {
@@ -971,6 +975,25 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
     }
 
     Ok(())
+}
+
+/// Exit full Viewer/Diff mode back to Browse or Git Status.
+fn exit_view_mode(
+    state: &mut AppState,
+    view_runner: &mut ViewRefreshRunner,
+    last_git_refresh: &mut Instant,
+) {
+    view_runner.cancel_pending();
+    state.goto_line_active = false;
+    state.goto_line_query.clear();
+    state.error_message = None;
+    state.view_diff_state = ViewDiffState::Normal;
+    if state.view_from_git {
+        state.mode = Mode::GitStatus;
+        *last_git_refresh = Instant::now();
+    } else {
+        state.mode = Mode::Browse;
+    }
 }
 
 /// Parse `line`, `line:col`, or `:col` into 0-based indices, clamping `0` to `1` (index `0`).

@@ -881,6 +881,11 @@ fn view_shortcuts(state: &AppState) -> Vec<(&'static str, &'static str)> {
     if state.view_diff_state == ViewDiffState::Normal {
         shortcuts.push(("/", "Find"));
     }
-    shortcuts.push(("Esc", "Back"));
+    let back_key = if state.view_wrap || state.view_hscroll == 0 {
+        "←/Esc"
+    } else {
+        "Esc"
+    };
+    shortcuts.push((back_key, "Back"));
     shortcuts
 }
