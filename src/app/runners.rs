@@ -984,7 +984,8 @@ pub(super) fn poll_view_live_update(
         .view_signature
         .as_ref()
         .is_some_and(|prev| prev.head != sig.head);
-    let track_git = state.view_from_git || state.view_diff_state != ViewDiffState::Normal;
+    let track_git =
+        state.is_git_repo || state.view_from_git || state.view_diff_state != ViewDiffState::Normal;
     let refresh_meta_for =
         (head_changed && track_git).then(|| (state.current_path.clone(), state.view_path.clone()));
 

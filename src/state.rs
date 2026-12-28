@@ -153,7 +153,8 @@ pub(crate) fn signature_with_git_meta(
 }
 
 pub(crate) fn compute_view_signature(state: &AppState) -> ViewSignature {
-    let track_git = state.view_from_git || state.view_diff_state != ViewDiffState::Normal;
+    let track_git =
+        state.is_git_repo || state.view_from_git || state.view_diff_state != ViewDiffState::Normal;
     let meta = track_git.then_some(state.view_git_meta.as_ref()).flatten();
     signature_with_git_meta(&state.view_path, meta)
 }
@@ -997,7 +998,9 @@ impl AppState {
     }
 
     pub fn refresh_view_signature(&mut self) {
-        self.view_git_meta = if self.view_from_git || self.view_diff_state != ViewDiffState::Normal
+        self.view_git_meta = if self.is_git_repo
+            || self.view_from_git
+            || self.view_diff_state != ViewDiffState::Normal
         {
             crate::git::metadata_paths(&self.current_path)
         } else {
