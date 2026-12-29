@@ -1015,7 +1015,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                         Some(entry)
                             if !entry.is_header
                                 && entry.category == crate::state::GitCategory::Unstaged
-                                && (entry.status == "A"
+                                && (entry.is_intent_to_add
                                     || crate::git::is_intent_to_add(
                                         &state.current_path,
                                         &entry.path,

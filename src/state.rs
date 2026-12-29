@@ -115,6 +115,7 @@ pub struct GitEntry {
     pub is_header: bool,
     pub category: GitCategory,
     pub count: usize,
+    pub is_intent_to_add: bool,
 }
 
 type GitStatusGroups = (Vec<GitEntry>, Vec<GitEntry>, Vec<GitEntry>);
@@ -1099,6 +1100,7 @@ impl AppState {
                 is_header: true,
                 category: GitCategory::Header,
                 count,
+                is_intent_to_add: false,
             });
             if !self.collapsed_git_sections.contains("Staged Changes") {
                 entries.extend(staged);
@@ -1114,6 +1116,7 @@ impl AppState {
                 is_header: true,
                 category: GitCategory::Header,
                 count,
+                is_intent_to_add: false,
             });
             if !self.collapsed_git_sections.contains("Unstaged Changes") {
                 entries.extend(unstaged);
@@ -1129,6 +1132,7 @@ impl AppState {
                 is_header: true,
                 category: GitCategory::Header,
                 count,
+                is_intent_to_add: false,
             });
             if !self.collapsed_git_sections.contains("Untracked Files") {
                 entries.extend(untracked);

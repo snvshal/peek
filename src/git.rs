@@ -55,6 +55,7 @@ pub(crate) fn parse_git_status_z(output: &[u8], repo_root: &Path) -> GitStatusGr
                 is_header: false,
                 category: GitCategory::Staged,
                 count: 0,
+                is_intent_to_add: false,
             });
         }
 
@@ -67,6 +68,7 @@ pub(crate) fn parse_git_status_z(output: &[u8], repo_root: &Path) -> GitStatusGr
                 is_header: false,
                 category: GitCategory::Unstaged,
                 count: 0,
+                is_intent_to_add: x == b' ' && y == b'A',
             });
         }
 
@@ -79,6 +81,7 @@ pub(crate) fn parse_git_status_z(output: &[u8], repo_root: &Path) -> GitStatusGr
                 is_header: false,
                 category: GitCategory::Untracked,
                 count: 0,
+                is_intent_to_add: false,
             });
         }
     }
@@ -111,8 +114,19 @@ pub(crate) fn read_status(
         &output.stdout
     };
 
+    let mut groups = parse_git_status_z(bytes, repo_root);
+    // Porcelain v1 reports deleted intent-to-add files as ` D`, so verify index flags for deletions.
+    for entry in &mut groups.1 {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        if !entry.is_intent_to_add && entry.status == "D" {
+            entry.is_intent_to_add = is_intent_to_add(repo_root, &entry.path);
+        }
+    }
+
     Ok(GitStatusResult {
-        groups: parse_git_status_z(bytes, repo_root),
+        groups,
         truncated: output.truncated,
         branch: get_branch(repo_root),
     })
@@ -1235,6 +1249,31 @@ RM both -> arrow.txt\0orig.txt\0\
         run_git(&["commit", "-m", "add empty"]);
         std::fs::remove_file(&real_empty).unwrap();
         assert!(!super::is_intent_to_add(&dir, &real_empty));
+
+        let status = super::read_status(&dir, None).unwrap();
+        let unstaged = &status.groups.1;
+        assert!(
+            unstaged
+                .iter()
+                .find(|e| e.display_path == "ita.txt")
+                .unwrap()
+                .is_intent_to_add
+        );
+        assert!(
+            unstaged
+                .iter()
+                .find(|e| e.display_path == "gone.txt")
+                .unwrap()
+                .is_intent_to_add
+        );
+        assert!(
+            !unstaged
+                .iter()
+                .find(|e| e.display_path == "real_empty.txt")
+                .unwrap()
+                .is_intent_to_add
+        );
+
         super::discard_unstaged(&dir, &real_empty).unwrap();
         assert!(real_empty.exists());
 
