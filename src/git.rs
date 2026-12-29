@@ -782,7 +782,7 @@ pub(crate) fn log(
         "-n",
         "100",
         "--date=short",
-        "--decorate=short",
+        "--decorate=full",
         "--pretty=format:%h%x09%ad%x09%an%x09%D%x09%s",
     ])
     .current_dir(current_path);
@@ -1282,7 +1282,7 @@ RM both -> arrow.txt\0orig.txt\0\
     }
 
     #[test]
-    fn log_includes_short_ref_decorations() {
+    fn log_includes_full_ref_decorations() {
         let dir = temp_repo("log_refs");
         std::fs::create_dir_all(&dir).unwrap();
         let run_git = |args: &[&str]| {
@@ -1300,14 +1300,28 @@ RM both -> arrow.txt\0orig.txt\0\
         run_git(&["add", "file.txt"]);
         run_git(&["commit", "-m", "initial commit"]);
         run_git(&["tag", "v1.0"]);
+        run_git(&["branch", "feature/foo"]);
 
         let (out, truncated) = super::log(&dir, None).unwrap();
         assert!(!truncated);
         let first_line = out.lines().next().unwrap();
         let cols: Vec<&str> = first_line.splitn(5, '\t').collect();
         assert_eq!(cols.len(), 5);
-        assert!(cols[3].contains("HEAD -> main"), "refs: {:?}", cols[3]);
-        assert!(cols[3].contains("tag: v1.0"), "refs: {:?}", cols[3]);
+        assert!(
+            cols[3].contains("HEAD -> refs/heads/main"),
+            "refs: {:?}",
+            cols[3]
+        );
+        assert!(
+            cols[3].contains("refs/heads/feature/foo"),
+            "refs: {:?}",
+            cols[3]
+        );
+        assert!(
+            cols[3].contains("tag: refs/tags/v1.0"),
+            "refs: {:?}",
+            cols[3]
+        );
         assert_eq!(cols[4], "initial commit");
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -544,7 +544,16 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
                         let joined = if refs.is_empty() {
                             format!("{}  {}  {}  {}", hash, date, author_col, subject)
                         } else {
-                            format!("{}  {}  {}  ({}) {}", hash, date, author_col, refs, subject)
+                            let short_refs: Vec<String> =
+                                refs.split(", ").map(|r| format_log_ref(r).0).collect();
+                            format!(
+                                "{}  {}  {}  ({}) {}",
+                                hash,
+                                date,
+                                author_col,
+                                short_refs.join(", "),
+                                subject
+                            )
                         };
                         let is_match_line = current_match.is_some_and(|(ml, _)| ml == logical_idx);
                         let base_style = if is_match_line {
@@ -578,17 +587,9 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
                                 if ri > 0 {
                                     spans.push(Span::styled(", ", theme::muted_style()));
                                 }
-                                let fg = if r == "HEAD" || r.starts_with("HEAD -> ") {
-                                    theme::ACCENT
-                                } else if r.starts_with("tag: ") {
-                                    theme::BRANCH
-                                } else if r.contains('/') {
-                                    theme::ERROR
-                                } else {
-                                    theme::STAGED
-                                };
+                                let (label, fg) = format_log_ref(r);
                                 spans.push(Span::styled(
-                                    r.to_string(),
+                                    label,
                                     Style::new().fg(fg).add_modifier(Modifier::BOLD),
                                 ));
                             }
@@ -849,6 +850,27 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
     }
 }
 
+/// Format a `--decorate=full` ref into its short display label and theme color.
+fn format_log_ref(raw: &str) -> (String, Color) {
+    if raw == "HEAD" {
+        ("HEAD".to_string(), theme::ACCENT)
+    } else if let Some(branch) = raw.strip_prefix("HEAD -> refs/heads/") {
+        (format!("HEAD -> {}", branch), theme::ACCENT)
+    } else if let Some(branch) = raw.strip_prefix("HEAD -> ") {
+        (format!("HEAD -> {}", branch), theme::ACCENT)
+    } else if let Some(tag) = raw.strip_prefix("tag: refs/tags/") {
+        (format!("tag: {}", tag), theme::BRANCH)
+    } else if let Some(remote) = raw.strip_prefix("refs/remotes/") {
+        (remote.to_string(), theme::ERROR)
+    } else if let Some(branch) = raw.strip_prefix("refs/heads/") {
+        (branch.to_string(), theme::STAGED)
+    } else if let Some(other) = raw.strip_prefix("refs/") {
+        (other.to_string(), theme::MUTED)
+    } else {
+        (raw.to_string(), theme::STAGED)
+    }
+}
+
 fn view_shortcuts(state: &AppState) -> Vec<(&'static str, &'static str)> {
     if state.goto_line_active {
         return vec![("Enter", "Jump"), ("Esc", "Cancel")];
@@ -921,4 +943,35 @@ fn view_shortcuts(state: &AppState) -> Vec<(&'static str, &'static str)> {
     };
     shortcuts.push((back_key, "Back"));
     shortcuts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_log_ref;
+    use crate::theme;
+
+    #[test]
+    fn format_log_ref_distinguishes_local_slash_branch_from_remote() {
+        assert_eq!(format_log_ref("HEAD"), ("HEAD".to_string(), theme::ACCENT));
+        assert_eq!(
+            format_log_ref("HEAD -> refs/heads/main"),
+            ("HEAD -> main".to_string(), theme::ACCENT)
+        );
+        assert_eq!(
+            format_log_ref("refs/heads/feature/foo"),
+            ("feature/foo".to_string(), theme::STAGED)
+        );
+        assert_eq!(
+            format_log_ref("refs/remotes/origin/feature/foo"),
+            ("origin/feature/foo".to_string(), theme::ERROR)
+        );
+        assert_eq!(
+            format_log_ref("tag: refs/tags/v1.0"),
+            ("tag: v1.0".to_string(), theme::BRANCH)
+        );
+        assert_eq!(
+            format_log_ref("refs/stash"),
+            ("stash".to_string(), theme::MUTED)
+        );
+    }
 }
