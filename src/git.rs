@@ -6,7 +6,9 @@ use std::sync::atomic::AtomicBool;
 
 use crate::process::{bytes_to_utf8_capped, run_command_capped};
 use crate::state::{BrowseGitMark, GitCategory, GitEntry};
+use crate::theme;
 use crate::viewer;
+use unicode_width::UnicodeWidthStr;
 
 pub(crate) const MAX_GIT_STATUS_BYTES: usize = 4 * 1024 * 1024;
 const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
@@ -809,6 +811,80 @@ pub(crate) fn log(
     } else {
         stderr
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LogRefKind {
+    Head,
+    Tag,
+    Remote,
+    Local,
+    Other,
+}
+
+/// Classify a `--decorate=full` ref and return its short display label.
+pub(crate) fn parse_log_ref(raw: &str) -> (String, LogRefKind) {
+    if raw == "HEAD" {
+        ("HEAD".to_string(), LogRefKind::Head)
+    } else if let Some(branch) = raw.strip_prefix("HEAD -> refs/heads/") {
+        (format!("HEAD -> {}", branch), LogRefKind::Head)
+    } else if let Some(branch) = raw.strip_prefix("HEAD -> ") {
+        (format!("HEAD -> {}", branch), LogRefKind::Head)
+    } else if let Some(tag) = raw.strip_prefix("tag: refs/tags/") {
+        (format!("tag: {}", tag), LogRefKind::Tag)
+    } else if let Some(remote) = raw.strip_prefix("refs/remotes/") {
+        (remote.to_string(), LogRefKind::Remote)
+    } else if let Some(branch) = raw.strip_prefix("refs/heads/") {
+        (branch.to_string(), LogRefKind::Local)
+    } else if let Some(other) = raw.strip_prefix("refs/") {
+        (other.to_string(), LogRefKind::Other)
+    } else {
+        (raw.to_string(), LogRefKind::Local)
+    }
+}
+
+/// Compute the aligned author column width (`8..=20`) shared by Log rendering and search.
+pub(crate) fn log_author_col_width(content: &str) -> usize {
+    content
+        .lines()
+        .filter_map(|line| line.split('\t').nth(2))
+        .map(|a| a.width())
+        .max()
+        .unwrap_or(8)
+        .clamp(8, 20)
+}
+
+/// Format a raw `git::log()` line to match the rendered text (shortened refs and truncated author).
+pub(crate) fn log_line_for_search(line: &str, author_col_w: usize) -> String {
+    let mut parts = line.splitn(5, '\t');
+    match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (Some(hash), Some(date), Some(author), Some(refs), Some(subject)) => {
+            let author_trunc = theme::truncate_right(author, author_col_w);
+            let author_pad = author_col_w.saturating_sub(author_trunc.width());
+            let author_col = format!("{}{}", author_trunc, " ".repeat(author_pad));
+            if refs.is_empty() {
+                format!("{}  {}  {}  {}", hash, date, author_col, subject)
+            } else {
+                let short_refs: Vec<String> =
+                    refs.split(", ").map(|r| parse_log_ref(r).0).collect();
+                format!(
+                    "{}  {}  {}  ({}) {}",
+                    hash,
+                    date,
+                    author_col,
+                    short_refs.join(", "),
+                    subject
+                )
+            }
+        }
+        _ => line.to_string(),
+    }
 }
 
 #[cfg(test)]

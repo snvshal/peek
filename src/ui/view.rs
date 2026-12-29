@@ -511,14 +511,7 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
         let mut max_line_w = 0usize;
 
         // Compute dynamic aligned author column width (clamped 8..=20) so messages line up cleanly.
-        let author_col_w = state
-            .view_content
-            .lines()
-            .filter_map(|line| line.split('\t').nth(2))
-            .map(|a| a.width())
-            .max()
-            .unwrap_or(8)
-            .clamp(8, 20);
+        let author_col_w = crate::git::log_author_col_width(&state.view_content);
 
         for (logical_idx, line) in state.view_content.lines().enumerate() {
             if let Some(target) = pending_target
@@ -541,20 +534,7 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
                     let author_pad = author_col_w.saturating_sub(author_trunc.width());
                     let author_col = format!("{}{}", author_trunc, " ".repeat(author_pad));
                     if should_highlight {
-                        let joined = if refs.is_empty() {
-                            format!("{}  {}  {}  {}", hash, date, author_col, subject)
-                        } else {
-                            let short_refs: Vec<String> =
-                                refs.split(", ").map(|r| format_log_ref(r).0).collect();
-                            format!(
-                                "{}  {}  {}  ({}) {}",
-                                hash,
-                                date,
-                                author_col,
-                                short_refs.join(", "),
-                                subject
-                            )
-                        };
+                        let joined = crate::git::log_line_for_search(line, author_col_w);
                         let is_match_line = current_match.is_some_and(|(ml, _)| ml == logical_idx);
                         let base_style = if is_match_line {
                             Style::new().fg(theme::SELECT_FG)
@@ -852,23 +832,15 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
 
 /// Format a `--decorate=full` ref into its short display label and theme color.
 fn format_log_ref(raw: &str) -> (String, Color) {
-    if raw == "HEAD" {
-        ("HEAD".to_string(), theme::ACCENT)
-    } else if let Some(branch) = raw.strip_prefix("HEAD -> refs/heads/") {
-        (format!("HEAD -> {}", branch), theme::ACCENT)
-    } else if let Some(branch) = raw.strip_prefix("HEAD -> ") {
-        (format!("HEAD -> {}", branch), theme::ACCENT)
-    } else if let Some(tag) = raw.strip_prefix("tag: refs/tags/") {
-        (format!("tag: {}", tag), theme::BRANCH)
-    } else if let Some(remote) = raw.strip_prefix("refs/remotes/") {
-        (remote.to_string(), theme::ERROR)
-    } else if let Some(branch) = raw.strip_prefix("refs/heads/") {
-        (branch.to_string(), theme::STAGED)
-    } else if let Some(other) = raw.strip_prefix("refs/") {
-        (other.to_string(), theme::MUTED)
-    } else {
-        (raw.to_string(), theme::STAGED)
-    }
+    let (label, kind) = crate::git::parse_log_ref(raw);
+    let color = match kind {
+        crate::git::LogRefKind::Head => theme::ACCENT,
+        crate::git::LogRefKind::Tag => theme::BRANCH,
+        crate::git::LogRefKind::Remote => theme::ERROR,
+        crate::git::LogRefKind::Local => theme::STAGED,
+        crate::git::LogRefKind::Other => theme::MUTED,
+    };
+    (label, color)
 }
 
 fn view_shortcuts(state: &AppState) -> Vec<(&'static str, &'static str)> {

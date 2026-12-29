@@ -854,17 +854,32 @@ impl AppState {
             self.search_query.to_lowercase().chars().collect()
         };
         let query_len = query_chars.len();
+        let is_log = self.view_file_status.as_deref() == Some("Log");
+        let log_author_w = is_log.then(|| crate::git::log_author_col_width(&self.view_content));
         let mut matches = Vec::new();
         for (line_idx, line) in self.view_content.lines().enumerate() {
-            collect_line_matches(
-                &mut matches,
-                line_idx,
-                line,
-                &query_chars,
-                query_len,
-                self.case_sensitive,
-                self.whole_word,
-            );
+            if let Some(author_w) = log_author_w {
+                let display = crate::git::log_line_for_search(line, author_w);
+                collect_line_matches(
+                    &mut matches,
+                    line_idx,
+                    &display,
+                    &query_chars,
+                    query_len,
+                    self.case_sensitive,
+                    self.whole_word,
+                );
+            } else {
+                collect_line_matches(
+                    &mut matches,
+                    line_idx,
+                    line,
+                    &query_chars,
+                    query_len,
+                    self.case_sensitive,
+                    self.whole_word,
+                );
+            }
         }
         self.search_matches = matches;
         if !self.search_matches.is_empty() {
@@ -1365,5 +1380,46 @@ mod tests {
         assert!(!backspace_at(&mut s, &mut cur));
         cur = 3;
         assert!(!delete_at(&mut s, &mut cur));
+    }
+
+    #[test]
+    fn log_infile_search_ignores_hidden_ref_prefixes() {
+        use super::{AppState, ViewDiffState};
+        use std::path::PathBuf;
+
+        let mut state = AppState::new(std::env::temp_dir());
+        state.enter_view(
+            PathBuf::from("git log"),
+            "abc1234\t2026-12-29\tVeryLongAuthorNameSuffixHidden\tHEAD -> refs/heads/main, refs/heads/feature/foo, refs/remotes/origin/feature/foo, tag: refs/tags/v1.0\tinit\n".to_string(),
+            ViewDiffState::Normal,
+            true,
+            Some("Log".to_string()),
+            false,
+        );
+        state.enter_infile_search();
+
+        state.search_query = "SuffixHidden".to_string();
+        state.update_infile_search();
+        assert!(state.search_matches.is_empty());
+
+        state.search_query = "refs/heads".to_string();
+        state.update_infile_search();
+        assert!(state.search_matches.is_empty());
+
+        state.search_query = "refs/remotes".to_string();
+        state.update_infile_search();
+        assert!(state.search_matches.is_empty());
+
+        state.search_query = "refs/tags".to_string();
+        state.update_infile_search();
+        assert!(state.search_matches.is_empty());
+
+        state.search_query = "feature/foo".to_string();
+        state.update_infile_search();
+        assert_eq!(state.search_matches.len(), 2);
+
+        state.search_query = "tag: v1.0".to_string();
+        state.update_infile_search();
+        assert_eq!(state.search_matches.len(), 1);
     }
 }
