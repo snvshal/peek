@@ -437,7 +437,20 @@ impl TextBuffer {
         if self.selection_range().is_some() {
             self.delete_selection_inner();
         }
-        let segs: Vec<&str> = norm.split('\n').collect();
+        let mut segs: Vec<&str> = norm.split('\n').collect();
+        let on_last_line = self.cursor_line == self.lines.len() - 1;
+        let at_line_end = self.cursor_col == self.current_line_len();
+        // When pasting text ending with '\n' at EOF of a buffer without a trailing newline,
+        // store that final newline in `trailing_newline` instead of creating a phantom blank line.
+        let promote_trailing_nl = on_last_line
+            && at_line_end
+            && !self.trailing_newline
+            && segs.len() > 1
+            && segs.last() == Some(&"");
+        if promote_trailing_nl {
+            segs.pop();
+            self.trailing_newline = true;
+        }
         if segs.len() == 1 {
             let line = &mut self.lines[self.cursor_line];
             let byte_idx = char_to_byte(line, self.cursor_col);
@@ -951,5 +964,31 @@ mod tests {
         assert!(buf.selection_range().is_none());
         buf.insert_char('b');
         assert_eq!(buf.lines, vec!["abxy"]);
+    }
+
+    #[test]
+    fn paste_trailing_newline_at_eof_sets_flag_without_phantom_line() {
+        // Without a trailing newline: promotes final '\n' to trailing_newline (no phantom line).
+        let mut buf = TextBuffer::from_str_with_path(PathBuf::from("eof.txt"), "hello");
+        buf.move_end();
+        buf.paste_text("world\n");
+        assert_eq!(buf.lines, vec!["helloworld"]);
+        assert!(buf.trailing_newline);
+        assert_eq!(buf.to_file_string(), "helloworld\n");
+
+        // Replacing all content via Select All + Paste round-trips cleanly.
+        buf.select_all();
+        buf.paste_text("a\nb\n");
+        assert_eq!(buf.lines, vec!["a", "b"]);
+        assert!(buf.trailing_newline);
+        assert_eq!(buf.to_file_string(), "a\nb\n");
+
+        // With an existing trailing newline: inserting "world\n" before it keeps both newlines.
+        let mut with_nl = TextBuffer::from_str_with_path(PathBuf::from("nl.txt"), "hello\n");
+        with_nl.move_end();
+        with_nl.paste_text("world\n");
+        assert_eq!(with_nl.lines, vec!["helloworld", ""]);
+        assert!(with_nl.trailing_newline);
+        assert_eq!(with_nl.to_file_string(), "helloworld\n\n");
     }
 }
