@@ -540,8 +540,36 @@ fn file_porcelain_xy(
     None
 }
 
+fn parse_ls_files_debug_has_ita(output: &str) -> bool {
+    const CE_INTENT_TO_ADD: u32 = 0x2000_0000;
+    output.lines().any(|line| {
+        line.strip_prefix("  size:")
+            .and_then(|rest| rest.split("\tflags: ").nth(1))
+            .and_then(|hex| u32::from_str_radix(hex.trim(), 16).ok())
+            .is_some_and(|flags| flags & CE_INTENT_TO_ADD != 0)
+    })
+}
+
+/// Returns true if `path` has Git's `CE_INTENT_TO_ADD` (`0x20000000`) index flag set,
+/// covering both live (` A`) and deleted (` D`) `git add -N` entries.
+pub(crate) fn is_intent_to_add(dir: &Path, path: &Path) -> bool {
+    let mut cmd = Command::new("git");
+    cmd.args(["--literal-pathspecs", "ls-files", "--debug", "--"])
+        .arg(path)
+        .current_dir(dir);
+    let Ok(out) = run_command_capped(&mut cmd, MAX_GIT_STATUS_BYTES, None) else {
+        return false;
+    };
+    if out.cancelled || !out.status.success() {
+        return false;
+    }
+    parse_ls_files_debug_has_ita(&String::from_utf8_lossy(&out.stdout))
+}
+
 pub(crate) fn discard_unstaged(dir: &Path, path: &Path) -> Result<(), String> {
-    if matches!(file_porcelain_xy(dir, path, None), Some((b' ', b'A'))) {
+    if matches!(file_porcelain_xy(dir, path, None), Some((b' ', b'A')))
+        || is_intent_to_add(dir, path)
+    {
         return Err("Cannot discard an intent-to-add file".to_string());
     }
     let target = [path.to_path_buf()];
@@ -1184,11 +1212,31 @@ RM both -> arrow.txt\0orig.txt\0\
         let ita = dir.join("ita.txt");
         std::fs::write(&ita, "keep-me\n").unwrap();
         run_git(&["add", "-N", "ita.txt"]);
+        assert!(super::is_intent_to_add(&dir, &ita));
         assert!(super::discard_unstaged(&dir, &ita).is_err());
         assert_eq!(
             std::fs::read_to_string(&ita).unwrap().replace("\r\n", "\n"),
             "keep-me\n"
         );
+
+        // Deleted intent-to-add (` D`) must also be refused so an empty file isn't recreated.
+        let gone = dir.join("gone.txt");
+        std::fs::write(&gone, "temp\n").unwrap();
+        run_git(&["add", "-N", "gone.txt"]);
+        std::fs::remove_file(&gone).unwrap();
+        assert!(super::is_intent_to_add(&dir, &gone));
+        assert!(super::discard_unstaged(&dir, &gone).is_err());
+        assert!(!gone.exists());
+
+        // A genuinely committed empty file that was deleted is NOT intent-to-add and restores cleanly.
+        let real_empty = dir.join("real_empty.txt");
+        std::fs::write(&real_empty, "").unwrap();
+        run_git(&["add", "real_empty.txt"]);
+        run_git(&["commit", "-m", "add empty"]);
+        std::fs::remove_file(&real_empty).unwrap();
+        assert!(!super::is_intent_to_add(&dir, &real_empty));
+        super::discard_unstaged(&dir, &real_empty).unwrap();
+        assert!(real_empty.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
