@@ -322,7 +322,7 @@ pub(super) fn render_edit(frame: &mut Frame, state: &mut AppState) {
         let bar_area = chunks[cidx];
         let (msg, fg) = if buf.confirm_exit {
             (
-                " Unsaved changes — [y] Save & exit   [n] Discard   [c/Esc] Cancel".to_string(),
+                " Unsaved changes — save before exiting?".to_string(),
                 theme::BRANCH,
             )
         } else if let Some(s) = &buf.status_message {
