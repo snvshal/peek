@@ -44,10 +44,10 @@ pub(super) fn render_edit(frame: &mut Frame, state: &mut AppState) {
     } else {
         vec![
             ("Ctrl+S", "Save"),
+            ("Ctrl+C/X/V", "Copy/Cut/Paste"),
             ("Ctrl+F", "Find"),
             ("Ctrl+Z", "Undo"),
-            ("Ctrl+G", "Line"),
-            ("Esc", "Exit"),
+            ("Esc/Ctrl+Q", "Exit"),
         ]
     };
 
@@ -213,6 +213,9 @@ pub(super) fn render_edit(frame: &mut Frame, state: &mut AppState) {
         None
     };
 
+    let selection_range = buf.selection_range();
+    let selection_style = Style::new().bg(theme::MATCH_BG).fg(theme::MATCH_FG);
+
     let items: Vec<ListItem> = buf
         .lines
         .iter()
@@ -245,7 +248,43 @@ pub(super) fn render_edit(frame: &mut Frame, state: &mut AppState) {
                 Span::styled(num_str, num_style),
                 Span::styled("│ ", sep_style),
             ];
-            let shown_w = if should_highlight {
+            let shown_w = if let Some(((sl, sc), (el, ec))) = selection_range
+                && line_idx >= sl
+                && line_idx <= el
+            {
+                let line_len = line_text.chars().count();
+                let start_c = if line_idx == sl { sc } else { 0 };
+                let end_c = if line_idx == el {
+                    ec.min(line_len)
+                } else {
+                    line_len
+                };
+                let to_byte = |ci: usize| {
+                    line_text
+                        .char_indices()
+                        .nth(ci)
+                        .map(|(i, _)| i)
+                        .unwrap_or(line_text.len())
+                };
+                let sb = to_byte(start_c);
+                let eb = to_byte(end_c);
+                let mut raw_spans = Vec::new();
+                if sb > 0 {
+                    raw_spans.push(Span::styled(line_text[..sb].to_string(), text_style));
+                }
+                if eb > sb {
+                    raw_spans.push(Span::styled(line_text[sb..eb].to_string(), selection_style));
+                }
+                if line_idx < el {
+                    raw_spans.push(Span::styled(" ".to_string(), selection_style));
+                } else if eb < line_text.len() {
+                    raw_spans.push(Span::styled(line_text[eb..].to_string(), text_style));
+                }
+                let sliced = slice_spans_by_display_width(raw_spans, buf.scroll_col, visible_cols);
+                let w: usize = sliced.iter().map(|s| s.content.width()).sum();
+                spans.extend(sliced);
+                w
+            } else if should_highlight {
                 let current_match_pos =
                     current_match.and_then(|(ml, mc)| if line_idx == ml { Some(mc) } else { None });
                 let hl_spans = highlight_text(

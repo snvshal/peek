@@ -2,12 +2,14 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use unicode_width::UnicodeWidthChar;
 
 pub const MAX_EDIT_SIZE: usize = 1024 * 1024; // 1 MB
 const MAX_UNDO: usize = 200;
 const MAX_UNDO_BYTES: usize = 8 * 1024 * 1024; // 8 MB cap across undo snapshots
+const PASTE_BURST_WINDOW: Duration = Duration::from_millis(15);
 pub const TAB_WIDTH: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,14 +66,8 @@ struct Snapshot {
     lines: Vec<String>,
     cursor_line: usize,
     cursor_col: usize,
+    trailing_newline: bool,
     revision: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EditKind {
-    InsertChar,
-    Backspace,
-    Other,
 }
 
 pub struct TextBuffer {
@@ -86,9 +82,10 @@ pub struct TextBuffer {
     pub dirty: bool,
     pub confirm_exit: bool,
     pub status_message: Option<String>,
+    pub selection_anchor: Option<(usize, usize)>,
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
-    last_edit: EditKind,
+    last_insert_at: Option<Instant>,
     next_revision: usize,
     current_revision: usize,
     saved_revision: usize,
@@ -146,9 +143,10 @@ impl TextBuffer {
             dirty: false,
             confirm_exit: false,
             status_message: None,
+            selection_anchor: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            last_edit: EditKind::Other,
+            last_insert_at: None,
             next_revision: 1,
             current_revision: 0,
             saved_revision: 0,
@@ -219,7 +217,7 @@ impl TextBuffer {
         self.saved_revision = self.current_revision;
         self.dirty = false;
         self.confirm_exit = false;
-        self.last_edit = EditKind::Other;
+        self.last_insert_at = None;
         self.status_message = Some("Saved".to_string());
         Ok(())
     }
@@ -229,6 +227,7 @@ impl TextBuffer {
             lines: self.lines.clone(),
             cursor_line: self.cursor_line,
             cursor_col: self.cursor_col,
+            trailing_newline: self.trailing_newline,
             revision: self.current_revision,
         }
     }
@@ -237,20 +236,16 @@ impl TextBuffer {
         snap.lines.iter().map(|l| l.len() + 24).sum()
     }
 
-    fn push_undo(&mut self, kind: EditKind, force: bool) {
-        let should_push = force || kind == EditKind::Other || kind != self.last_edit;
-        if should_push {
-            self.undo_stack.push(self.snapshot());
-            let mut total_bytes: usize = self.undo_stack.iter().map(Self::snapshot_bytes).sum();
-            while self.undo_stack.len() > 1
-                && (self.undo_stack.len() > MAX_UNDO || total_bytes > MAX_UNDO_BYTES)
-            {
-                let removed = self.undo_stack.remove(0);
-                total_bytes = total_bytes.saturating_sub(Self::snapshot_bytes(&removed));
-            }
+    fn push_undo(&mut self) {
+        self.undo_stack.push(self.snapshot());
+        let mut total_bytes: usize = self.undo_stack.iter().map(Self::snapshot_bytes).sum();
+        while self.undo_stack.len() > 1
+            && (self.undo_stack.len() > MAX_UNDO || total_bytes > MAX_UNDO_BYTES)
+        {
+            let removed = self.undo_stack.remove(0);
+            total_bytes = total_bytes.saturating_sub(Self::snapshot_bytes(&removed));
         }
         self.redo_stack.clear();
-        self.last_edit = kind;
         self.current_revision = self.next_revision;
         self.next_revision += 1;
         self.dirty = self.current_revision != self.saved_revision;
@@ -265,10 +260,12 @@ impl TextBuffer {
         self.lines = prev.lines;
         self.cursor_line = prev.cursor_line.min(self.lines.len().saturating_sub(1));
         self.cursor_col = prev.cursor_col.min(self.current_line_len());
+        self.trailing_newline = prev.trailing_newline;
         self.current_revision = prev.revision;
         self.dirty = self.current_revision != self.saved_revision;
-        self.last_edit = EditKind::Other;
         self.confirm_exit = false;
+        self.selection_anchor = None;
+        self.last_insert_at = None;
         self.status_message = Some("Undone".to_string());
         true
     }
@@ -281,17 +278,208 @@ impl TextBuffer {
         self.lines = next.lines;
         self.cursor_line = next.cursor_line.min(self.lines.len().saturating_sub(1));
         self.cursor_col = next.cursor_col.min(self.current_line_len());
+        self.trailing_newline = next.trailing_newline;
         self.current_revision = next.revision;
         self.dirty = self.current_revision != self.saved_revision;
-        self.last_edit = EditKind::Other;
         self.confirm_exit = false;
+        self.selection_anchor = None;
+        self.last_insert_at = None;
         self.status_message = Some("Redone".to_string());
         true
     }
 
+    pub fn selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
+        let anchor = self.selection_anchor?;
+        let cursor = (self.cursor_line, self.cursor_col);
+        if anchor == cursor {
+            return None;
+        }
+        if anchor < cursor {
+            Some((anchor, cursor))
+        } else {
+            Some((cursor, anchor))
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+    }
+
+    pub fn begin_or_keep_selection(&mut self) {
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some((self.cursor_line, self.cursor_col));
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        self.selection_anchor = Some((0, 0));
+        self.cursor_line = self.lines.len().saturating_sub(1);
+        self.cursor_col = self.current_line_len();
+    }
+
+    fn is_all_selected(&self) -> bool {
+        let last_line = self.lines.len().saturating_sub(1);
+        let last_col = self.lines.last().map(|l| l.chars().count()).unwrap_or(0);
+        self.selection_range() == Some(((0, 0), (last_line, last_col)))
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let ((sl, sc), (el, ec)) = self.selection_range()?;
+        let all_selected = self.trailing_newline && self.is_all_selected();
+        if sl == el {
+            let line = &self.lines[sl];
+            let sb = char_to_byte(line, sc);
+            let eb = char_to_byte(line, ec);
+            let mut out = line[sb..eb].to_string();
+            if all_selected {
+                out.push_str(self.line_ending.as_str());
+            }
+            return Some(out);
+        }
+        let mut parts = Vec::with_capacity(el - sl + 1);
+        let first = &self.lines[sl];
+        parts.push(&first[char_to_byte(first, sc)..]);
+        for line in &self.lines[sl + 1..el] {
+            parts.push(line.as_str());
+        }
+        let last = &self.lines[el];
+        parts.push(&last[..char_to_byte(last, ec)]);
+        let mut out = parts.join(self.line_ending.as_str());
+        if all_selected {
+            out.push_str(self.line_ending.as_str());
+        }
+        Some(out)
+    }
+
+    fn delete_selection_inner(&mut self) {
+        let Some(((sl, sc), (el, ec))) = self.selection_range() else {
+            return;
+        };
+        let clear_trailing_nl = self.is_all_selected();
+        if sl == el {
+            let line = &mut self.lines[sl];
+            let sb = char_to_byte(line, sc);
+            let eb = char_to_byte(line, ec);
+            line.replace_range(sb..eb, "");
+        } else {
+            let tail = {
+                let last = &self.lines[el];
+                last[char_to_byte(last, ec)..].to_string()
+            };
+            let first = &mut self.lines[sl];
+            first.truncate(char_to_byte(first, sc));
+            first.push_str(&tail);
+            self.lines.drain(sl + 1..=el);
+        }
+        if clear_trailing_nl {
+            self.trailing_newline = false;
+        }
+        self.cursor_line = sl;
+        self.cursor_col = sc;
+        self.selection_anchor = None;
+    }
+
+    pub fn copy_text(&mut self) -> (String, bool) {
+        if let Some(sel) = self.selected_text() {
+            self.status_message = Some("Copied selection".to_string());
+            return (sel, false);
+        }
+        let text = format!(
+            "{}{}",
+            self.lines[self.cursor_line],
+            self.line_ending.as_str()
+        );
+        self.status_message = Some("Copied line".to_string());
+        (text, true)
+    }
+
+    pub fn cut_text(&mut self) -> (String, bool) {
+        self.last_insert_at = None;
+        if let Some(sel) = self.selected_text() {
+            self.push_undo();
+            self.delete_selection_inner();
+            self.status_message = Some("Cut selection".to_string());
+            return (sel, false);
+        }
+        if self.lines.len() == 1 && self.lines[0].is_empty() && !self.trailing_newline {
+            self.selection_anchor = None;
+            return (String::new(), true);
+        }
+        self.push_undo();
+        let text = format!(
+            "{}{}",
+            self.lines[self.cursor_line],
+            self.line_ending.as_str()
+        );
+        if self.lines.len() > 1 {
+            self.lines.remove(self.cursor_line);
+            if self.cursor_line >= self.lines.len() {
+                self.cursor_line = self.lines.len() - 1;
+            }
+        } else {
+            self.lines[0].clear();
+            self.trailing_newline = false;
+        }
+        self.cursor_col = 0;
+        self.selection_anchor = None;
+        self.status_message = Some("Cut line".to_string());
+        (text, true)
+    }
+
+    pub fn paste_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.last_insert_at = None;
+        let norm = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.push_undo();
+        if self.selection_range().is_some() {
+            self.delete_selection_inner();
+        }
+        let segs: Vec<&str> = norm.split('\n').collect();
+        if segs.len() == 1 {
+            let line = &mut self.lines[self.cursor_line];
+            let byte_idx = char_to_byte(line, self.cursor_col);
+            line.insert_str(byte_idx, segs[0]);
+            self.cursor_col += segs[0].chars().count();
+        } else {
+            let tail = {
+                let line = &mut self.lines[self.cursor_line];
+                let byte_idx = char_to_byte(line, self.cursor_col);
+                let tail = line.split_off(byte_idx);
+                line.push_str(segs[0]);
+                tail
+            };
+            let last_idx = segs.len() - 1;
+            for (offset, seg) in segs[1..last_idx].iter().enumerate() {
+                self.lines
+                    .insert(self.cursor_line + 1 + offset, (*seg).to_string());
+            }
+            let last_seg = segs[last_idx];
+            let new_col = last_seg.chars().count();
+            self.cursor_line += last_idx;
+            self.lines
+                .insert(self.cursor_line, format!("{}{}", last_seg, tail));
+            self.cursor_col = new_col;
+        }
+        self.selection_anchor = None;
+        self.status_message = Some("Pasted".to_string());
+    }
+
     pub fn insert_char(&mut self, c: char) {
-        let break_coalesce = c.is_whitespace() || self.last_edit != EditKind::InsertChar;
-        self.push_undo(EditKind::InsertChar, break_coalesce);
+        let now = Instant::now();
+        // Treat rapid character bursts (e.g. non-bracketed Windows terminal paste) as one undo step.
+        let is_burst = self.selection_range().is_none()
+            && self
+                .last_insert_at
+                .is_some_and(|prev| now.duration_since(prev) <= PASTE_BURST_WINDOW);
+        if !is_burst {
+            self.push_undo();
+        }
+        self.last_insert_at = Some(now);
+        if self.selection_range().is_some() {
+            self.delete_selection_inner();
+        }
         let line = &mut self.lines[self.cursor_line];
         let byte_idx = char_to_byte(line, self.cursor_col);
         line.insert(byte_idx, c);
@@ -299,7 +487,11 @@ impl TextBuffer {
     }
 
     pub fn insert_tab(&mut self) {
-        self.push_undo(EditKind::Other, true);
+        self.last_insert_at = None;
+        self.push_undo();
+        if self.selection_range().is_some() {
+            self.delete_selection_inner();
+        }
         let line = &mut self.lines[self.cursor_line];
         let byte_idx = char_to_byte(line, self.cursor_col);
         let spaces = " ".repeat(TAB_WIDTH);
@@ -308,7 +500,11 @@ impl TextBuffer {
     }
 
     pub fn insert_newline(&mut self) {
-        self.push_undo(EditKind::Other, true);
+        self.last_insert_at = None;
+        self.push_undo();
+        if self.selection_range().is_some() {
+            self.delete_selection_inner();
+        }
         let indent: String = self.lines[self.cursor_line]
             .chars()
             .take_while(|c| *c == ' ' || *c == '\t')
@@ -324,15 +520,21 @@ impl TextBuffer {
     }
 
     pub fn backspace(&mut self) {
+        self.last_insert_at = None;
+        if self.selection_range().is_some() {
+            self.push_undo();
+            self.delete_selection_inner();
+            return;
+        }
         if self.cursor_col > 0 {
-            self.push_undo(EditKind::Backspace, self.last_edit != EditKind::Backspace);
+            self.push_undo();
             let line = &mut self.lines[self.cursor_line];
             let start = char_to_byte(line, self.cursor_col - 1);
             let end = char_to_byte(line, self.cursor_col);
             line.replace_range(start..end, "");
             self.cursor_col -= 1;
         } else if self.cursor_line > 0 {
-            self.push_undo(EditKind::Other, true);
+            self.push_undo();
             let current = self.lines.remove(self.cursor_line);
             self.cursor_line -= 1;
             let prev = &mut self.lines[self.cursor_line];
@@ -343,22 +545,27 @@ impl TextBuffer {
     }
 
     pub fn delete(&mut self) {
+        self.last_insert_at = None;
+        if self.selection_range().is_some() {
+            self.push_undo();
+            self.delete_selection_inner();
+            return;
+        }
         let len = self.current_line_len();
         if self.cursor_col < len {
-            self.push_undo(EditKind::Other, true);
+            self.push_undo();
             let line = &mut self.lines[self.cursor_line];
             let start = char_to_byte(line, self.cursor_col);
             let end = char_to_byte(line, self.cursor_col + 1);
             line.replace_range(start..end, "");
         } else if self.cursor_line + 1 < self.lines.len() {
-            self.push_undo(EditKind::Other, true);
+            self.push_undo();
             let next = self.lines.remove(self.cursor_line + 1);
             self.lines[self.cursor_line].push_str(&next);
         }
     }
 
     pub fn move_left(&mut self) {
-        self.last_edit = EditKind::Other;
         if self.cursor_col > 0 {
             self.cursor_col -= 1;
         } else if self.cursor_line > 0 {
@@ -368,7 +575,6 @@ impl TextBuffer {
     }
 
     pub fn move_right(&mut self) {
-        self.last_edit = EditKind::Other;
         let len = self.current_line_len();
         if self.cursor_col < len {
             self.cursor_col += 1;
@@ -379,7 +585,6 @@ impl TextBuffer {
     }
 
     pub fn move_up(&mut self) {
-        self.last_edit = EditKind::Other;
         if self.cursor_line > 0 {
             self.cursor_line -= 1;
             self.cursor_col = self.cursor_col.min(self.current_line_len());
@@ -387,7 +592,6 @@ impl TextBuffer {
     }
 
     pub fn move_down(&mut self) {
-        self.last_edit = EditKind::Other;
         if self.cursor_line + 1 < self.lines.len() {
             self.cursor_line += 1;
             self.cursor_col = self.cursor_col.min(self.current_line_len());
@@ -395,7 +599,6 @@ impl TextBuffer {
     }
 
     pub fn move_home(&mut self) {
-        self.last_edit = EditKind::Other;
         let first_non_ws = self.lines[self.cursor_line]
             .chars()
             .take_while(|c| c.is_whitespace())
@@ -408,26 +611,22 @@ impl TextBuffer {
     }
 
     pub fn move_end(&mut self) {
-        self.last_edit = EditKind::Other;
         self.cursor_col = self.current_line_len();
     }
 
     pub fn move_page_up(&mut self, page_height: usize) {
-        self.last_edit = EditKind::Other;
         let step = page_height.saturating_sub(2).max(1);
         self.cursor_line = self.cursor_line.saturating_sub(step);
         self.cursor_col = self.cursor_col.min(self.current_line_len());
     }
 
     pub fn move_page_down(&mut self, page_height: usize) {
-        self.last_edit = EditKind::Other;
         let step = page_height.saturating_sub(2).max(1);
         self.cursor_line = (self.cursor_line + step).min(self.lines.len().saturating_sub(1));
         self.cursor_col = self.cursor_col.min(self.current_line_len());
     }
 
     pub fn move_word_left(&mut self) {
-        self.last_edit = EditKind::Other;
         if self.cursor_col == 0 {
             if self.cursor_line > 0 {
                 self.cursor_line -= 1;
@@ -453,7 +652,6 @@ impl TextBuffer {
     }
 
     pub fn move_word_right(&mut self) {
-        self.last_edit = EditKind::Other;
         let chars: Vec<char> = self.lines[self.cursor_line].chars().collect();
         let len = chars.len();
         if self.cursor_col >= len {
@@ -514,11 +712,13 @@ impl TextBuffer {
     pub fn jump_to_line(&mut self, line_idx: usize) {
         self.cursor_line = line_idx.min(self.lines.len().saturating_sub(1));
         self.cursor_col = 0;
+        self.selection_anchor = None;
     }
 
     pub fn jump_to_line_col(&mut self, line_idx: usize, col_idx: usize) {
         self.cursor_line = line_idx.min(self.lines.len().saturating_sub(1));
         self.cursor_col = col_idx.min(self.current_line_len());
+        self.selection_anchor = None;
     }
 }
 
@@ -573,18 +773,33 @@ mod tests {
         let mut buf = TextBuffer::from_str_with_path(PathBuf::from("d.txt"), "");
         assert!(!buf.dirty);
         buf.insert_char('h');
+        buf.last_insert_at = None;
         buf.insert_char('i');
         assert!(buf.dirty);
         assert_eq!(buf.lines[0], "hi");
 
-        // Coalesced insert undoes back to clean saved state
+        // Each character edit (spaced past the paste-burst window) is its own undo step.
+        assert!(buf.undo());
+        assert_eq!(buf.lines[0], "h");
+        assert!(buf.dirty);
         assert!(buf.undo());
         assert_eq!(buf.lines[0], "");
         assert!(!buf.dirty);
 
         assert!(buf.redo());
+        assert_eq!(buf.lines[0], "h");
+        assert!(buf.dirty);
+        assert!(buf.redo());
         assert_eq!(buf.lines[0], "hi");
         assert!(buf.dirty);
+
+        // Rapid character bursts (e.g. non-bracketed terminal paste) undo together in one step.
+        buf.insert_char('x');
+        buf.insert_char('y');
+        buf.insert_char('z');
+        assert_eq!(buf.lines[0], "hixyz");
+        assert!(buf.undo());
+        assert_eq!(buf.lines[0], "hi");
     }
 
     #[test]
@@ -623,5 +838,104 @@ mod tests {
         assert_eq!(buf.cursor_display_col(), 5);
         buf.cursor_col = 3; // after second '\t' -> next tab stop col 8
         assert_eq!(buf.cursor_display_col(), 8);
+    }
+
+    #[test]
+    fn selection_replace_copy_cut_and_paste() {
+        let mut buf = TextBuffer::from_str_with_path(PathBuf::from("s.txt"), "hello\nworld\nend");
+        // Select "llo\nwo" across two lines.
+        buf.cursor_line = 0;
+        buf.cursor_col = 2;
+        buf.begin_or_keep_selection();
+        buf.cursor_line = 1;
+        buf.cursor_col = 2;
+        assert_eq!(buf.selected_text().as_deref(), Some("llo\nwo"));
+
+        let (copied, is_line) = buf.copy_text();
+        assert!(!is_line);
+        assert_eq!(copied, "llo\nwo");
+
+        // Typing replaces selection cleanly.
+        buf.insert_char('!');
+        assert_eq!(buf.lines, vec!["he!rld", "end"]);
+        assert_eq!((buf.cursor_line, buf.cursor_col), (0, 3));
+        assert!(buf.selection_range().is_none());
+
+        // Undo restores both lines.
+        assert!(buf.undo());
+        assert_eq!(buf.lines, vec!["hello", "world", "end"]);
+
+        // Copy & cut whole line when no selection.
+        buf.cursor_line = 1;
+        buf.cursor_col = 2;
+        let (line_copy, is_line) = buf.copy_text();
+        assert!(is_line);
+        assert_eq!(line_copy, "world\n");
+
+        let (line_cut, is_line) = buf.cut_text();
+        assert!(is_line);
+        assert_eq!(line_cut, "world\n");
+        assert_eq!(buf.lines, vec!["hello", "end"]);
+        assert_eq!((buf.cursor_line, buf.cursor_col), (1, 0));
+
+        // Paste inserts cut line back at cursor.
+        buf.paste_text(&line_cut);
+        assert_eq!(buf.lines, vec!["hello", "world", "end"]);
+
+        // Select all + backspace empties buffer cleanly.
+        buf.select_all();
+        buf.backspace();
+        assert_eq!(buf.lines, vec![""]);
+        assert_eq!((buf.cursor_line, buf.cursor_col), (0, 0));
+    }
+
+    #[test]
+    fn select_all_includes_trailing_newline() {
+        let mut buf = TextBuffer::from_str_with_path(PathBuf::from("nl.txt"), "hello\nworld\n");
+        assert!(buf.trailing_newline);
+
+        buf.select_all();
+        let (copied, is_line) = buf.copy_text();
+        assert!(!is_line);
+        assert_eq!(copied, "hello\nworld\n");
+
+        let (cut, _) = buf.cut_text();
+        assert_eq!(cut, "hello\nworld\n");
+        assert_eq!(buf.to_file_string(), "");
+        assert!(!buf.trailing_newline);
+
+        assert!(buf.undo());
+        assert_eq!(buf.to_file_string(), "hello\nworld\n");
+        assert!(buf.trailing_newline);
+
+        buf.select_all();
+        buf.backspace();
+        assert_eq!(buf.to_file_string(), "");
+        assert!(!buf.trailing_newline);
+
+        assert!(buf.undo());
+        assert_eq!(buf.to_file_string(), "hello\nworld\n");
+        assert!(buf.trailing_newline);
+    }
+
+    #[test]
+    fn cut_empty_buffer_is_noop() {
+        let mut buf = TextBuffer::from_str_with_path(PathBuf::from("empty.txt"), "");
+        assert!(!buf.dirty);
+        let (cut, is_line) = buf.cut_text();
+        assert!(is_line);
+        assert_eq!(cut, "");
+        assert!(!buf.dirty);
+        assert!(!buf.undo());
+
+        // A file with only a trailing newline removes that newline on cut.
+        let mut nl = TextBuffer::from_str_with_path(PathBuf::from("only_nl.txt"), "\n");
+        let (cut_nl, is_line) = nl.cut_text();
+        assert!(is_line);
+        assert_eq!(cut_nl, "\n");
+        assert_eq!(nl.to_file_string(), "");
+        assert!(nl.dirty);
+        assert!(nl.undo());
+        assert_eq!(nl.to_file_string(), "\n");
     }
 }

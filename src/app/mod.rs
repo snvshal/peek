@@ -19,7 +19,7 @@ use crate::ui;
 use actions::{
     apply_file_prompt, exit_edit_mode, handle_builtin_edit, handle_copy_path, handle_edit,
     handle_git_log, handle_git_open, handle_git_toggle_stage, handle_open, handle_view_git_cycle,
-    is_readonly_git_view,
+    is_readonly_git_view, read_system_clipboard, write_osc52,
 };
 use runners::{
     BrowseGitRunner, GitRefreshRunner, PreviewRunner, SearchRunner, ViewRefreshRunner,
@@ -91,6 +91,11 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
         ) {
             last_preview_left = None;
         }
+
+        let edit_focused = state.mode == Mode::Edit
+            && state.search_mode == SearchMode::Off
+            && !state.goto_line_active
+            && state.file_prompt == FilePrompt::None;
 
         match action {
             Action::Quit => {
@@ -311,6 +316,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                             if let Some(buf) = state.edit_buffer.as_mut()
                                 && !buf.confirm_exit
                             {
+                                buf.clear_selection();
                                 buf.move_page_up(FAST_SCROLL_STEP + 2);
                             }
                         }
@@ -335,6 +341,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                             if let Some(buf) = state.edit_buffer.as_mut()
                                 && !buf.confirm_exit
                             {
+                                buf.clear_selection();
                                 buf.move_page_down(FAST_SCROLL_STEP + 2);
                             }
                         }
@@ -370,6 +377,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     if let Some(buf) = state.edit_buffer.as_mut()
                         && !buf.confirm_exit
                     {
+                        buf.clear_selection();
                         buf.move_up();
                     }
                 } else if state.search_mode == SearchMode::FileName
@@ -399,6 +407,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     if let Some(buf) = state.edit_buffer.as_mut()
                         && !buf.confirm_exit
                     {
+                        buf.clear_selection();
                         buf.move_down();
                     }
                 } else if state.search_mode == SearchMode::FileName
@@ -442,6 +451,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     if let Some(buf) = state.edit_buffer.as_mut()
                         && !buf.confirm_exit
                     {
+                        buf.clear_selection();
                         buf.move_left();
                     }
                 } else if state.mode == Mode::View {
@@ -487,6 +497,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     if let Some(buf) = state.edit_buffer.as_mut()
                         && !buf.confirm_exit
                     {
+                        buf.clear_selection();
                         buf.move_right();
                     }
                 } else if state.mode == Mode::View {
@@ -601,6 +612,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     if let Some(buf) = state.edit_buffer.as_mut()
                         && !buf.confirm_exit
                     {
+                        buf.clear_selection();
                         buf.move_home();
                     }
                 } else if state.preview.open
@@ -647,6 +659,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     if let Some(buf) = state.edit_buffer.as_mut()
                         && !buf.confirm_exit
                     {
+                        buf.clear_selection();
                         buf.move_end();
                     }
                 } else if state.preview.open
@@ -681,6 +694,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     && state.mode == Mode::Edit
                     && !buf.confirm_exit
                 {
+                    buf.clear_selection();
                     buf.move_page_up(state.edit_viewport_height);
                 }
             }
@@ -689,6 +703,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     && state.mode == Mode::Edit
                     && !buf.confirm_exit
                 {
+                    buf.clear_selection();
                     buf.move_page_down(state.edit_viewport_height);
                 }
             }
@@ -697,6 +712,7 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     && state.mode == Mode::Edit
                     && !buf.confirm_exit
                 {
+                    buf.clear_selection();
                     buf.move_word_left();
                 }
             }
@@ -705,8 +721,128 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     && state.mode == Mode::Edit
                     && !buf.confirm_exit
                 {
+                    buf.clear_selection();
                     buf.move_word_right();
                 }
+            }
+            Action::SelectLeft => {
+                if edit_focused
+                    && let Some(buf) = state.edit_buffer.as_mut()
+                    && !buf.confirm_exit
+                {
+                    buf.begin_or_keep_selection();
+                    buf.move_left();
+                }
+            }
+            Action::SelectRight => {
+                if edit_focused
+                    && let Some(buf) = state.edit_buffer.as_mut()
+                    && !buf.confirm_exit
+                {
+                    buf.begin_or_keep_selection();
+                    buf.move_right();
+                }
+            }
+            Action::SelectUp => {
+                if edit_focused
+                    && let Some(buf) = state.edit_buffer.as_mut()
+                    && !buf.confirm_exit
+                {
+                    buf.begin_or_keep_selection();
+                    buf.move_up();
+                }
+            }
+            Action::SelectDown => {
+                if edit_focused
+                    && let Some(buf) = state.edit_buffer.as_mut()
+                    && !buf.confirm_exit
+                {
+                    buf.begin_or_keep_selection();
+                    buf.move_down();
+                }
+            }
+            Action::SelectHome => {
+                if edit_focused
+                    && let Some(buf) = state.edit_buffer.as_mut()
+                    && !buf.confirm_exit
+                {
+                    buf.begin_or_keep_selection();
+                    buf.move_home();
+                }
+            }
+            Action::SelectEnd => {
+                if edit_focused
+                    && let Some(buf) = state.edit_buffer.as_mut()
+                    && !buf.confirm_exit
+                {
+                    buf.begin_or_keep_selection();
+                    buf.move_end();
+                }
+            }
+            Action::SelectWordLeft => {
+                if edit_focused
+                    && let Some(buf) = state.edit_buffer.as_mut()
+                    && !buf.confirm_exit
+                {
+                    buf.begin_or_keep_selection();
+                    buf.move_word_left();
+                }
+            }
+            Action::SelectWordRight => {
+                if edit_focused
+                    && let Some(buf) = state.edit_buffer.as_mut()
+                    && !buf.confirm_exit
+                {
+                    buf.begin_or_keep_selection();
+                    buf.move_word_right();
+                }
+            }
+            Action::SelectAll => {
+                if edit_focused
+                    && let Some(buf) = state.edit_buffer.as_mut()
+                    && !buf.confirm_exit
+                {
+                    buf.select_all();
+                }
+            }
+            Action::Copy => {
+                if edit_focused
+                    && let Some(buf) = state.edit_buffer.as_mut()
+                    && !buf.confirm_exit
+                {
+                    let (text, _) = buf.copy_text();
+                    state.edit_clipboard = text.clone();
+                    if let Err(e) = write_osc52(terminal, &text) {
+                        buf.status_message = Some(format!("Copy failed: {}", e));
+                    }
+                }
+            }
+            Action::Cut => {
+                if edit_focused
+                    && let Some(buf) = state.edit_buffer.as_mut()
+                    && !buf.confirm_exit
+                {
+                    let (text, _) = buf.cut_text();
+                    if !text.is_empty() {
+                        state.edit_clipboard = text.clone();
+                        if let Err(e) = write_osc52(terminal, &text) {
+                            buf.status_message = Some(format!("Cut failed: {}", e));
+                        }
+                    }
+                }
+            }
+            Action::Paste => {
+                let pasted = read_system_clipboard()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        (!state.edit_clipboard.is_empty()).then(|| state.edit_clipboard.clone())
+                    });
+                if let Some(text) = pasted {
+                    paste_into_focused(&mut state, &text, &mut search_runner);
+                }
+            }
+            Action::PasteText(text) => {
+                paste_into_focused(&mut state, &text, &mut search_runner);
             }
             Action::Tab => {
                 if let Some(buf) = state.edit_buffer.as_mut()
@@ -1080,6 +1216,48 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
     }
 
     Ok(())
+}
+
+/// Route pasted text to whichever text input currently has focus (prompt, go-to-line, search, or editor).
+fn paste_into_focused(state: &mut AppState, text: &str, search_runner: &mut SearchRunner) {
+    if !matches!(state.file_prompt, FilePrompt::None) {
+        match &mut state.file_prompt {
+            FilePrompt::NewFile { input, cursor, .. }
+            | FilePrompt::NewDir { input, cursor, .. }
+            | FilePrompt::Rename { input, cursor, .. }
+            | FilePrompt::GitCommit { input, cursor } => {
+                for c in text.chars().filter(|c| *c != '\r' && *c != '\n') {
+                    insert_char_at(input, cursor, c);
+                }
+            }
+            _ => {}
+        }
+    } else if state.goto_line_active {
+        for c in text.chars() {
+            let allow = if c == ':' {
+                state.mode == Mode::Edit && !state.goto_line_query.contains(':')
+            } else {
+                c.is_ascii_digit()
+            };
+            if allow && state.goto_line_query.len() < 16 {
+                insert_char_at(&mut state.goto_line_query, &mut state.goto_line_cursor, c);
+            }
+        }
+    } else if state.search_mode != SearchMode::Off {
+        let mut changed = false;
+        for c in text.chars().filter(|c| *c != '\r' && *c != '\n') {
+            insert_char_at(&mut state.search_query, &mut state.search_cursor, c);
+            changed = true;
+        }
+        if changed {
+            search_runner.schedule_or_run(state);
+        }
+    } else if state.mode == Mode::Edit
+        && let Some(buf) = state.edit_buffer.as_mut()
+        && !buf.confirm_exit
+    {
+        buf.paste_text(text);
+    }
 }
 
 /// Exit full Viewer/Diff mode back to Browse or Git Status.

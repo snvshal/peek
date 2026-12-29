@@ -13,6 +13,7 @@ mod viewer;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -96,7 +97,7 @@ fn main() -> io::Result<()> {
 
 pub(crate) fn restore_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
     let mut stdout = io::stdout();
     let _ = execute!(stdout, crossterm::cursor::Show);
 }
@@ -133,7 +134,7 @@ fn run_app(dir: &Path) -> io::Result<()> {
     enable_raw_mode()?;
     let mut guard = TerminalGuard::new();
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -141,7 +142,11 @@ fn run_app(dir: &Path) -> io::Result<()> {
 
     guard.deactivate();
     let cleanup_raw = disable_raw_mode();
-    let cleanup_alt = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let cleanup_alt = execute!(
+        terminal.backend_mut(),
+        DisableBracketedPaste,
+        LeaveAlternateScreen
+    );
     let cleanup_cur = terminal.show_cursor();
     cleanup_raw?;
     cleanup_alt?;

@@ -96,9 +96,10 @@ peek --version          # show version
 | `Ctrl+G` (`:` in View) | —                         | Go to line number            | Go to `[line][:col]`      | —                     |
 | `w` (`←`/`→` `h`/`l`) | —                         | Toggle wrap / pan horizontally | —                       | —                     |
 | `Ctrl+S`              | —                          | —                            | Save file                 | —                     |
+| `Ctrl+C` / `X` / `V`  | `Ctrl+C` quits             | `Ctrl+C` quits               | Copy / Cut / Paste (line if none; OSC 52 + internal) | `Ctrl+C` quits |
+| `Ctrl+A` / `Shift+Arrows` | —                      | —                            | Select all / select text  | —                     |
 | `Ctrl+Z` / `Ctrl+Y`   | —                          | —                            | Undo / Redo               | —                     |
 | `q`                   | Quit                       | — (`Esc` exits)              | (types `q`; `Ctrl+Q` exits w/ prompt) | — (`Esc` exits) |
-| `Ctrl+C`              | Quit                       | Quit                         | Exit (prompts if unsaved); cancels search | Quit       |
 | `f`                   | File name search (live)    | —                            | —                         | —                     |
 | `/` (`Ctrl+F` Edit)   | Text content search (live) | In-file search (live)        | In-editor search (live)   | —                     |
 | `Alt+c`               | Toggle case sensitivity    | Toggle case sensitivity      | —                         | —                     |
@@ -106,7 +107,7 @@ peek --version          # show version
 
 ## Editing
 
-- **`e` — Built-in Quick Edit**: Opens text files (up to 1 MB) right inside `peek` with line numbers, active-line highlight, horizontal scrolling, auto-indent, `Tab` (4 spaces), smart `Home`, `Ctrl+←`/`→` word jumps, coalesced undo/redo (`Ctrl+Z`/`Ctrl+Y`), `Ctrl+F` live search (with `Aa`/`Ww`), `Ctrl+G` go-to-line, and `LF`/`CRLF` preservation. Exits with an unsaved-changes prompt (`y` Save, `n` Discard, `c`/`Esc` Cancel).
+- **`e` — Built-in Quick Edit**: Opens text files (up to 1 MB) right inside `peek` with line numbers, active-line highlight, horizontal scrolling, auto-indent, `Tab` (4 spaces), smart `Home`, `Ctrl+←`/`→` word jumps, `Shift+Arrows`/`Shift+Home`/`Shift+End`/`Ctrl+A` selection, `Ctrl+C`/`X`/`V` copy/cut/paste (line-wise when nothing is selected; OSC 52 + internal clipboard), undo/redo (`Ctrl+Z`/`Ctrl+Y`), `Ctrl+F` live search (with `Aa`/`Ww`), `Ctrl+G` go-to-line, and `LF`/`CRLF` preservation. Exits with `Esc`/`Ctrl+Q` and an unsaved-changes prompt (`y` Save, `n` Discard, `c`/`Esc` Cancel).
 - **`E` — External Editor**: Resolves `$EDITOR` → `$VISUAL` → `edit` → `nano` → `nvim` → `vim` → `vi` (supports quoted paths and arguments like `"C:\Program Files\...\Code.exe" --wait`). Binary, non-UTF-8, or > 1 MB files are refused by `e` with a notice prompting you to press `E`.
 
 ## Search

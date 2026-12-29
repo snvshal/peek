@@ -2,6 +2,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -525,7 +526,11 @@ pub(super) fn edit_file(
     };
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        DisableBracketedPaste,
+        LeaveAlternateScreen
+    )?;
     terminal.show_cursor()?;
 
     let result = editor::open_file(&editor, filepath);
@@ -533,7 +538,7 @@ pub(super) fn edit_file(
     enable_raw_mode()?;
     let mut guard = crate::TerminalGuard::new();
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     *terminal = Terminal::new(backend)?;
     guard.deactivate();
@@ -557,6 +562,63 @@ pub(super) fn edit_file(
     Ok(())
 }
 
+pub(super) fn write_osc52(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    text: &str,
+) -> io::Result<()> {
+    let encoded = base64_encode(text.as_bytes());
+    let seq = format!("\x1b]52;c;{}\x07", encoded);
+    let backend = terminal.backend_mut();
+    backend
+        .write_all(seq.as_bytes())
+        .and_then(|()| backend.flush())
+}
+
+pub(super) fn read_system_clipboard() -> Option<String> {
+    use std::process::{Command, Stdio};
+
+    #[cfg(windows)]
+    {
+        let out = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $s = Get-Clipboard -Raw; if ($null -ne $s) { [Console]::Out.Write($s) }",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if out.status.success() {
+            return String::from_utf8(out.stdout).ok();
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("pbpaste").stdin(Stdio::null()).output().ok()?;
+        if out.status.success() {
+            return String::from_utf8(out.stdout).ok();
+        }
+        None
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        for (prog, args) in [
+            ("wl-paste", &["--no-newline"][..]),
+            ("xclip", &["-o", "-selection", "clipboard"][..]),
+            ("xsel", &["-ob"][..]),
+        ] {
+            if let Ok(out) = Command::new(prog).args(args).stdin(Stdio::null()).output()
+                && out.status.success()
+                && let Ok(text) = String::from_utf8(out.stdout)
+            {
+                return Some(text);
+            }
+        }
+        None
+    }
+}
+
 pub(super) fn handle_copy_path(
     state: &mut AppState,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -577,13 +639,7 @@ pub(super) fn handle_copy_path(
         return;
     };
     let text = path.to_string_lossy().into_owned();
-    let encoded = base64_encode(text.as_bytes());
-    let seq = format!("\x1b]52;c;{}\x07", encoded);
-    let backend = terminal.backend_mut();
-    match backend
-        .write_all(seq.as_bytes())
-        .and_then(|()| backend.flush())
-    {
+    match write_osc52(terminal, &text) {
         Ok(()) => {
             let label = theme::truncate_left(&text, 48);
             state.error_message = None;
