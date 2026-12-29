@@ -528,47 +528,78 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
                 resolved_scroll = Some(visual_rows.len());
             }
 
-            let mut parts = line.splitn(4, '\t');
-            let base_spans: Vec<Span<'static>> =
-                match (parts.next(), parts.next(), parts.next(), parts.next()) {
-                    (Some(hash), Some(date), Some(author), Some(subject)) => {
-                        let author_trunc = theme::truncate_right(author, author_col_w);
-                        let author_pad = author_col_w.saturating_sub(author_trunc.width());
-                        let author_col = format!("{}{}", author_trunc, " ".repeat(author_pad));
-                        if should_highlight {
-                            let joined = format!("{}  {}  {}  {}", hash, date, author_col, subject);
-                            let is_match_line =
-                                current_match.is_some_and(|(ml, _)| ml == logical_idx);
-                            let base_style = if is_match_line {
-                                Style::new().fg(theme::SELECT_FG)
-                            } else {
-                                theme::text_style()
-                            };
-                            highlight_text_owned(
-                                &joined,
-                                &state.search_query,
-                                state.case_sensitive,
-                                state.whole_word,
-                                None,
-                                base_style,
-                            )
+            let mut parts = line.splitn(5, '\t');
+            let base_spans: Vec<Span<'static>> = match (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) {
+                (Some(hash), Some(date), Some(author), Some(refs), Some(subject)) => {
+                    let author_trunc = theme::truncate_right(author, author_col_w);
+                    let author_pad = author_col_w.saturating_sub(author_trunc.width());
+                    let author_col = format!("{}{}", author_trunc, " ".repeat(author_pad));
+                    if should_highlight {
+                        let joined = if refs.is_empty() {
+                            format!("{}  {}  {}  {}", hash, date, author_col, subject)
                         } else {
-                            vec![
-                                Span::styled(
-                                    hash.to_string(),
-                                    Style::new().fg(theme::BRANCH).add_modifier(Modifier::BOLD),
-                                ),
-                                Span::raw("  "),
-                                Span::styled(date.to_string(), theme::muted_style()),
-                                Span::raw("  "),
-                                Span::styled(author_col, Style::new().fg(theme::SYMLINK)),
-                                Span::raw("  "),
-                                Span::styled(subject.to_string(), theme::text_style()),
-                            ]
+                            format!("{}  {}  {}  ({}) {}", hash, date, author_col, refs, subject)
+                        };
+                        let is_match_line = current_match.is_some_and(|(ml, _)| ml == logical_idx);
+                        let base_style = if is_match_line {
+                            Style::new().fg(theme::SELECT_FG)
+                        } else {
+                            theme::text_style()
+                        };
+                        highlight_text_owned(
+                            &joined,
+                            &state.search_query,
+                            state.case_sensitive,
+                            state.whole_word,
+                            None,
+                            base_style,
+                        )
+                    } else {
+                        let mut spans = vec![
+                            Span::styled(
+                                hash.to_string(),
+                                Style::new().fg(theme::BRANCH).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::raw("  "),
+                            Span::styled(date.to_string(), theme::muted_style()),
+                            Span::raw("  "),
+                            Span::styled(author_col, Style::new().fg(theme::SYMLINK)),
+                            Span::raw("  "),
+                        ];
+                        if !refs.is_empty() {
+                            spans.push(Span::styled("(", theme::muted_style()));
+                            for (ri, r) in refs.split(", ").enumerate() {
+                                if ri > 0 {
+                                    spans.push(Span::styled(", ", theme::muted_style()));
+                                }
+                                let fg = if r == "HEAD" || r.starts_with("HEAD -> ") {
+                                    theme::ACCENT
+                                } else if r.starts_with("tag: ") {
+                                    theme::BRANCH
+                                } else if r.contains('/') {
+                                    theme::ERROR
+                                } else {
+                                    theme::STAGED
+                                };
+                                spans.push(Span::styled(
+                                    r.to_string(),
+                                    Style::new().fg(fg).add_modifier(Modifier::BOLD),
+                                ));
+                            }
+                            spans.push(Span::styled(") ", theme::muted_style()));
                         }
+                        spans.push(Span::styled(subject.to_string(), theme::text_style()));
+                        spans
                     }
-                    _ => vec![Span::styled(line.to_string(), theme::muted_style())],
-                };
+                }
+                _ => vec![Span::styled(line.to_string(), theme::muted_style())],
+            };
 
             let row_width: usize = base_spans.iter().map(|s| s.content.width()).sum();
             if state.view_wrap {

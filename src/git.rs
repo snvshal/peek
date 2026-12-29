@@ -782,7 +782,8 @@ pub(crate) fn log(
         "-n",
         "100",
         "--date=short",
-        "--pretty=format:%h%x09%ad%x09%an%x09%s",
+        "--decorate=short",
+        "--pretty=format:%h%x09%ad%x09%an%x09%D%x09%s",
     ])
     .current_dir(current_path);
     let out = run_command_capped(&mut cmd, viewer::MAX_VIEW_SIZE, cancel)
@@ -1276,6 +1277,38 @@ RM both -> arrow.txt\0orig.txt\0\
 
         super::discard_unstaged(&dir, &real_empty).unwrap();
         assert!(real_empty.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_includes_short_ref_decorations() {
+        let dir = temp_repo("log_refs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .expect("git must be installed");
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("file.txt"), "hello\n").unwrap();
+        run_git(&["add", "file.txt"]);
+        run_git(&["commit", "-m", "initial commit"]);
+        run_git(&["tag", "v1.0"]);
+
+        let (out, truncated) = super::log(&dir, None).unwrap();
+        assert!(!truncated);
+        let first_line = out.lines().next().unwrap();
+        let cols: Vec<&str> = first_line.splitn(5, '\t').collect();
+        assert_eq!(cols.len(), 5);
+        assert!(cols[3].contains("HEAD -> main"), "refs: {:?}", cols[3]);
+        assert!(cols[3].contains("tag: v1.0"), "refs: {:?}", cols[3]);
+        assert_eq!(cols[4], "initial commit");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
