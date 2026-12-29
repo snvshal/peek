@@ -353,6 +353,7 @@ impl TextBuffer {
 
     fn delete_selection_inner(&mut self) {
         let Some(((sl, sc), (el, ec))) = self.selection_range() else {
+            self.selection_anchor = None;
             return;
         };
         let clear_trailing_nl = self.is_all_selected();
@@ -477,9 +478,7 @@ impl TextBuffer {
             self.push_undo();
         }
         self.last_insert_at = Some(now);
-        if self.selection_range().is_some() {
-            self.delete_selection_inner();
-        }
+        self.delete_selection_inner();
         let line = &mut self.lines[self.cursor_line];
         let byte_idx = char_to_byte(line, self.cursor_col);
         line.insert(byte_idx, c);
@@ -489,9 +488,7 @@ impl TextBuffer {
     pub fn insert_tab(&mut self) {
         self.last_insert_at = None;
         self.push_undo();
-        if self.selection_range().is_some() {
-            self.delete_selection_inner();
-        }
+        self.delete_selection_inner();
         let line = &mut self.lines[self.cursor_line];
         let byte_idx = char_to_byte(line, self.cursor_col);
         let spaces = " ".repeat(TAB_WIDTH);
@@ -502,9 +499,7 @@ impl TextBuffer {
     pub fn insert_newline(&mut self) {
         self.last_insert_at = None;
         self.push_undo();
-        if self.selection_range().is_some() {
-            self.delete_selection_inner();
-        }
+        self.delete_selection_inner();
         let indent: String = self.lines[self.cursor_line]
             .chars()
             .take_while(|c| *c == ' ' || *c == '\t')
@@ -526,6 +521,7 @@ impl TextBuffer {
             self.delete_selection_inner();
             return;
         }
+        self.selection_anchor = None;
         if self.cursor_col > 0 {
             self.push_undo();
             let line = &mut self.lines[self.cursor_line];
@@ -551,6 +547,7 @@ impl TextBuffer {
             self.delete_selection_inner();
             return;
         }
+        self.selection_anchor = None;
         let len = self.current_line_len();
         if self.cursor_col < len {
             self.push_undo();
@@ -937,5 +934,22 @@ mod tests {
         assert!(nl.dirty);
         assert!(nl.undo());
         assert_eq!(nl.to_file_string(), "\n");
+    }
+
+    #[test]
+    fn collapsed_selection_clears_anchor_before_editing() {
+        let mut buf = TextBuffer::from_str_with_path(PathBuf::from("c.txt"), "xy");
+        // Extend selection right then back to anchor (collapses selection_range to None).
+        buf.begin_or_keep_selection();
+        buf.move_right();
+        buf.move_left();
+        assert!(buf.selection_range().is_none());
+        assert!(buf.selection_anchor.is_some());
+
+        buf.insert_char('a');
+        assert!(buf.selection_anchor.is_none());
+        assert!(buf.selection_range().is_none());
+        buf.insert_char('b');
+        assert_eq!(buf.lines, vec!["abxy"]);
     }
 }
