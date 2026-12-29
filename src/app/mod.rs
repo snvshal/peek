@@ -797,6 +797,24 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                     buf.move_word_right();
                 }
             }
+            Action::SelectFastUp => {
+                if edit_focused
+                    && let Some(buf) = state.edit_buffer.as_mut()
+                    && !buf.confirm_exit
+                {
+                    buf.begin_or_keep_selection();
+                    buf.move_page_up(FAST_SCROLL_STEP + 2);
+                }
+            }
+            Action::SelectFastDown => {
+                if edit_focused
+                    && let Some(buf) = state.edit_buffer.as_mut()
+                    && !buf.confirm_exit
+                {
+                    buf.begin_or_keep_selection();
+                    buf.move_page_down(FAST_SCROLL_STEP + 2);
+                }
+            }
             Action::SelectAll => {
                 if edit_focused
                     && let Some(buf) = state.edit_buffer.as_mut()
