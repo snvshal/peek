@@ -1,7 +1,7 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{List, ListItem, Paragraph},
 };
@@ -12,8 +12,8 @@ use crate::theme;
 
 use super::preview::{preview_focused_shortcuts, render_preview_pane};
 use super::{
-    apply_vertical_padding, badge_span, highlight_text_owned, input_window, make_frame_block,
-    render_divider, render_scrollbar, split_dir_and_name,
+    highlight_text_owned, input_window, meta_span, render_chrome, render_divider, render_scrollbar,
+    render_status_bar, split_dir_and_name,
 };
 
 // ---------------------------------------------------------------------------
@@ -76,16 +76,15 @@ fn render_browse_list_screen(frame: &mut Frame, area: Rect, state: &mut AppState
         s
     };
 
-    // Right title: [branch]  BROWSE  pos/total
+    // Right title: branch · browse · pos/total
     let mut right_spans: Vec<Span> = vec![Span::raw(" ")];
     let mut right_width = 1usize;
 
     if let Some(branch) = state.git_branch.as_ref() {
         let label = theme::truncate_right(branch, 18);
-        let text = format!(" {} ", label);
-        right_width += text.width() + 1;
-        right_spans.push(Span::styled(text, theme::branch_style()));
-        right_spans.push(Span::raw(" "));
+        right_width += label.width() + 3;
+        right_spans.push(Span::styled(label, theme::branch_style()));
+        right_spans.push(Span::styled(" · ", theme::muted_style()));
     }
 
     let pos_text = if state.entries.is_empty() {
@@ -93,26 +92,20 @@ fn render_browse_list_screen(frame: &mut Frame, area: Rect, state: &mut AppState
     } else {
         format!("{}/{}", state.selected_index + 1, state.entries.len())
     };
-    right_width += " BROWSE ".width() + 1 + pos_text.width() + 1;
-    right_spans.push(badge_span("BROWSE", theme::mode_badge_style(theme::ACCENT)));
+    right_width += "browse".width() + 3 + pos_text.width() + 1;
+    right_spans.push(meta_span("browse", theme::mode_style()));
     if state.show_hidden {
-        right_width += " ALL ".width() + 1;
-        right_spans.push(Span::raw(" "));
-        right_spans.push(Span::styled(
-            " ALL ",
-            Style::new()
-                .fg(theme::MUTED)
-                .bg(theme::HEADER_BADGE_BG)
-                .add_modifier(Modifier::BOLD),
-        ));
+        right_width += "all".width() + 3;
+        right_spans.push(Span::styled(" · ", theme::muted_style()));
+        right_spans.push(meta_span("all", theme::muted_style()));
     }
-    right_spans.push(Span::raw(" "));
+    right_spans.push(Span::styled(" · ", theme::muted_style()));
     right_spans.push(Span::styled(pos_text, theme::subtle_style()));
     right_spans.push(Span::raw(" "));
 
     // Left title: shortened path truncated cleanly
     let raw_path = theme::shorten_path(&state.current_path);
-    let path_budget = (area.width as usize).saturating_sub(right_width + 6);
+    let path_budget = (area.width as usize).saturating_sub(right_width + 2);
     let display_path = theme::truncate_left(&raw_path, path_budget);
     let left_title = Line::from(vec![
         Span::raw(" "),
@@ -121,7 +114,7 @@ fn render_browse_list_screen(frame: &mut Frame, area: Rect, state: &mut AppState
     ]);
     let right_title = Line::from(right_spans);
 
-    let border_color = if is_confirm_delete {
+    let hairline = if is_confirm_delete {
         theme::ERROR
     } else if prompt_active {
         theme::ACCENT_DIM
@@ -129,30 +122,7 @@ fn render_browse_list_screen(frame: &mut Frame, area: Rect, state: &mut AppState
         theme::BORDER
     };
 
-    let block = make_frame_block(
-        left_title,
-        right_title,
-        &shortcuts,
-        area.width,
-        border_color,
-    );
-    let raw_inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let inner = if is_text_prompt {
-        if raw_inner.height >= 8 {
-            Rect {
-                x: raw_inner.x,
-                y: raw_inner.y,
-                width: raw_inner.width,
-                height: raw_inner.height - 1,
-            }
-        } else {
-            raw_inner
-        }
-    } else {
-        apply_vertical_padding(raw_inner)
-    };
+    let inner = render_chrome(frame, area, left_title, right_title, &shortcuts, hairline);
 
     if inner.height == 0 || inner.width == 0 {
         return;
@@ -238,81 +208,64 @@ fn render_browse_list_screen(frame: &mut Frame, area: Rect, state: &mut AppState
                 } else {
                     (String::new(), theme::MUTED)
                 };
-            let pad = (bar_area.width as usize).saturating_sub(text.width());
-            let line = Line::from(vec![
-                Span::styled(
-                    text,
-                    Style::new()
-                        .bg(Color::Indexed(236))
-                        .fg(fg)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" ".repeat(pad), Style::new().bg(Color::Indexed(236))),
-            ]);
-            frame.render_widget(Paragraph::new(line), bar_area);
+            render_status_bar(frame, bar_area, text, fg);
         }
     }
 }
 
 fn render_action_menu_bar(frame: &mut Frame, area: Rect, state: &AppState) {
-    let bg = Color::Indexed(236);
+    let bg = theme::STATUS_BG;
     let bg_style = Style::new().bg(bg);
-    let key_style = Style::new()
-        .bg(bg)
-        .fg(theme::BRANCH)
-        .add_modifier(Modifier::BOLD);
-    let desc_style = Style::new().bg(bg).fg(theme::TEXT);
+    let key_style = Style::new().bg(bg).fg(theme::KEY_FG);
+    let desc_style = Style::new().bg(bg).fg(theme::MUTED);
 
     let mut actions: Vec<(&str, &str)> = Vec::new();
     let title = if let Some(entry) = state.selected_entry() {
         if entry.is_dir {
-            actions.push(("Enter", "Open"));
+            actions.push(("Enter", "open"));
             if !entry.is_symlink {
                 actions.push((
                     "Space",
                     if entry.is_expanded {
-                        "Collapse"
+                        "collapse"
                     } else {
-                        "Expand"
+                        "expand"
                     },
                 ));
             }
         } else {
-            actions.push(("e", "Edit"));
-            actions.push(("E", "Ext"));
+            actions.push(("e", "edit"));
+            actions.push(("E", "ext"));
             if entry.depth > 0 {
-                actions.push(("Space", "Collapse"));
+                actions.push(("Space", "collapse"));
             }
         }
         if entry.name != ".git" {
-            actions.push(("r", "Rename"));
-            actions.push(("d", "Delete"));
+            actions.push(("r", "rename"));
+            actions.push(("d", "delete"));
         }
-        actions.push(("n", "New"));
-        actions.push(("N", "Folder"));
+        actions.push(("n", "new"));
+        actions.push(("N", "folder"));
         let suffix = if entry.is_dir { "/" } else { "" };
         format!(" {}{} ", entry.name, suffix)
     } else {
-        actions.push(("n", "New"));
-        actions.push(("N", "Folder"));
-        " Actions ".to_string()
+        actions.push(("n", "new"));
+        actions.push(("N", "folder"));
+        " actions ".to_string()
     };
 
     let mut spans: Vec<Span> = vec![Span::styled(
         theme::truncate_right(&title, (area.width as usize).min(24)),
-        Style::new()
-            .bg(bg)
-            .fg(theme::ACCENT)
-            .add_modifier(Modifier::BOLD),
+        Style::new().bg(bg).fg(theme::ACCENT),
     )];
     let mut used = spans[0].content.width();
 
     for (key, label) in actions {
-        let item_w = 2 + key.width() + 1 + label.width();
+        let item_w = 3 + key.width() + 1 + label.width();
         if used + item_w + 1 > area.width as usize {
             break;
         }
-        spans.push(Span::styled("  ", bg_style));
+        spans.push(Span::styled("   ", bg_style));
         spans.push(Span::styled(key, key_style));
         spans.push(Span::styled(" ", bg_style));
         spans.push(Span::styled(label, desc_style));
@@ -565,31 +518,26 @@ fn render_browse_search_screen(frame: &mut Frame, area: Rect, state: &mut AppSta
     shortcuts.push(("Alt+w", "Word"));
     shortcuts.push(("Esc", "Cancel"));
 
-    let (badge_label, badge_color) = match state.search_mode {
-        SearchMode::FileName => ("FILES", theme::BRANCH),
-        SearchMode::RepoContent => ("SEARCH", theme::BRANCH),
-        _ => ("FIND", theme::ACCENT),
+    let (mode_label, mode_color) = match state.search_mode {
+        SearchMode::FileName => ("files", theme::BRANCH),
+        SearchMode::RepoContent => ("search", theme::BRANCH),
+        _ => ("find", theme::ACCENT),
     };
 
     let mut right_spans: Vec<Span> = vec![Span::raw(" ")];
     let mut right_width = 1usize;
     if let Some(branch) = state.git_branch.as_ref() {
         let label = theme::truncate_right(branch, 16);
-        let text = format!(" {} ", label);
-        right_width += text.width() + 1;
-        right_spans.push(Span::styled(text, theme::branch_style()));
-        right_spans.push(Span::raw(" "));
+        right_width += label.width() + 3;
+        right_spans.push(Span::styled(label, theme::branch_style()));
+        right_spans.push(Span::styled(" · ", theme::muted_style()));
     }
-    let badge_text = format!(" {} ", badge_label);
-    right_width += badge_text.width() + 1;
-    right_spans.push(Span::styled(
-        badge_text,
-        theme::mode_badge_style(badge_color),
-    ));
+    right_width += mode_label.width() + 1;
+    right_spans.push(meta_span(mode_label, theme::mode_badge_style(mode_color)));
     right_spans.push(Span::raw(" "));
 
     let raw_path = theme::shorten_path(&state.current_path);
-    let path_budget = (area.width as usize).saturating_sub(right_width + 6);
+    let path_budget = (area.width as usize).saturating_sub(right_width + 2);
     let display_path = theme::truncate_left(&raw_path, path_budget);
     let left_title = Line::from(vec![
         Span::raw(" "),
@@ -597,26 +545,23 @@ fn render_browse_search_screen(frame: &mut Frame, area: Rect, state: &mut AppSta
         Span::raw(" "),
     ]);
 
-    let block = make_frame_block(
+    let inner = render_chrome(
+        frame,
+        area,
         left_title,
         Line::from(right_spans),
         &shortcuts,
-        area.width,
         theme::ACCENT_DIM,
     );
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
 
     if inner.height < 3 || inner.width == 0 {
         return;
     }
 
-    let bottom_pad = u16::from(inner.height >= 8);
     let chunks = Layout::vertical([
-        Constraint::Length(1),          // Search input bar
-        Constraint::Length(1),          // Subtle divider
-        Constraint::Fill(1),            // Results list
-        Constraint::Length(bottom_pad), // Bottom breathing room
+        Constraint::Length(1), // Search input bar
+        Constraint::Length(1), // Subtle divider
+        Constraint::Fill(1),   // Results list
     ])
     .split(inner);
 
@@ -685,11 +630,11 @@ pub(super) fn render_search_input_bar(
         right_spans.push(Span::styled(count_str.to_string(), theme::subtle_style()));
         right_spans.push(Span::raw("  "));
     }
-    right_spans.push(badge_span("Aa", theme::toggle_style(case_sensitive)));
+    right_spans.push(meta_span("aa", theme::toggle_style(case_sensitive)));
     right_spans.push(Span::raw(" "));
-    right_spans.push(badge_span("Ww", theme::toggle_style(whole_word)));
+    right_spans.push(meta_span("ww", theme::toggle_style(whole_word)));
     right_spans.push(Span::raw(" "));
-    right_w += 4 + 1 + 4; // " Aa " + " " + " Ww "
+    right_w += 2 + 1 + 2; // "aa" + " " + "ww"
 
     let prompt_w = prompt.width();
     let query_budget = (area.width as usize).saturating_sub(prompt_w + right_w + 1);

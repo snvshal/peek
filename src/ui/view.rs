@@ -12,8 +12,8 @@ use crate::theme;
 
 use super::browse::render_search_input_bar;
 use super::{
-    apply_vertical_padding, highlight_text, highlight_text_owned, make_frame_block,
-    parse_hunk_header, render_divider, render_goto_line_bar, render_scrollbar,
+    chrome_inner, highlight_text, highlight_text_owned, parse_hunk_header, render_chrome,
+    render_divider, render_goto_line_bar, render_scrollbar, render_status_bar,
     slice_by_display_width, slice_spans_by_display_width,
 };
 
@@ -23,12 +23,7 @@ use super::{
 
 pub(super) fn render_view(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
-    let raw_inner = Rect {
-        x: area.x + 1,
-        y: area.y + 1,
-        width: area.width.saturating_sub(2),
-        height: area.height.saturating_sub(2),
-    };
+    let raw_inner = chrome_inner(area);
 
     let show_goto_bar = state.goto_line_active;
     let show_search_bar = !show_goto_bar && state.search_mode == SearchMode::InFile;
@@ -37,20 +32,7 @@ pub(super) fn render_view(frame: &mut Frame, state: &mut AppState) {
     let show_error_bar = state.error_message.is_some();
     let show_notice_bar = state.view_update_notice.is_some() || state.status_notice.is_some();
 
-    let inner = if show_top_bar {
-        if raw_inner.height >= 8 {
-            Rect {
-                x: raw_inner.x,
-                y: raw_inner.y,
-                width: raw_inner.width,
-                height: raw_inner.height - 1,
-            }
-        } else {
-            raw_inner
-        }
-    } else {
-        apply_vertical_padding(raw_inner)
-    };
+    let inner = raw_inner;
 
     if inner.height > 0 && inner.width > 0 {
         let mut constraints = Vec::new();
@@ -73,7 +55,7 @@ pub(super) fn render_view(frame: &mut Frame, state: &mut AppState) {
         if has_top_bar {
             if show_goto_bar {
                 let total = if state.view_diff_state != ViewDiffState::Normal {
-                    state.view_content.lines().count()
+                    diff_max_file_line(&state.view_content)
                 } else {
                     state.view_line_count
                 };
@@ -135,18 +117,7 @@ pub(super) fn render_view(frame: &mut Frame, state: &mut AppState) {
                     theme::BRANCH,
                 )
             };
-            let pad = (bar_area.width as usize).saturating_sub(text.width());
-            let line = Line::from(vec![
-                Span::styled(
-                    text,
-                    Style::new()
-                        .bg(Color::Indexed(236))
-                        .fg(fg)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" ".repeat(pad), Style::new().bg(Color::Indexed(236))),
-            ]);
-            frame.render_widget(Paragraph::new(line), bar_area);
+            render_status_bar(frame, bar_area, text, fg);
         }
     }
 
@@ -160,72 +131,87 @@ pub(super) fn render_view(frame: &mut Frame, state: &mut AppState) {
     let mut right_spans: Vec<Span> = vec![Span::raw(" ")];
     let mut right_width = 1usize;
 
-    if let Some(branch) = state.git_branch.as_ref() {
-        let label = theme::truncate_right(branch, 16);
-        let text = format!(" {} ", label);
-        right_width += text.width() + 1;
-        right_spans.push(Span::styled(text, theme::branch_style()));
-        right_spans.push(Span::raw(" "));
+    let is_log_view = state.view_file_status.as_deref() == Some("Log");
+    if !is_log_view && state.view_diff_state != ViewDiffState::Normal {
+        if let Some(status) = &state.view_file_status {
+            let color = match status.as_str() {
+                s if s.starts_with("Staged") => theme::STAGED,
+                s if s.starts_with("Unstaged") => theme::UNSTAGED,
+                s if s.starts_with("Untracked") => theme::UNTRACKED,
+                _ => theme::MUTED,
+            };
+            push_header_status(
+                &mut right_spans,
+                &mut right_width,
+                &status.to_ascii_lowercase(),
+                color,
+            );
+        }
+    } else if !is_log_view {
+        if state.view_has_staged {
+            push_header_status(&mut right_spans, &mut right_width, "staged", theme::STAGED);
+        }
+        if state.view_has_unstaged {
+            push_header_status(
+                &mut right_spans,
+                &mut right_width,
+                "unstaged",
+                theme::UNSTAGED,
+            );
+        }
+        if state.view_is_untracked {
+            push_header_status(
+                &mut right_spans,
+                &mut right_width,
+                "untracked",
+                theme::UNTRACKED,
+            );
+        }
     }
 
-    let is_log_view = state.view_file_status.as_deref() == Some("Log");
+    if let Some(branch) = state.git_branch.as_ref() {
+        let label = theme::truncate_right(branch, 16);
+        right_width += label.width() + 3;
+        right_spans.push(Span::styled(label, theme::branch_style()));
+        right_spans.push(Span::styled(" · ", theme::muted_style()));
+    }
+
     if is_log_view {
-        let text = " LOG ";
-        right_width += text.width() + 1;
-        right_spans.push(Span::styled(text, theme::mode_badge_style(theme::ACCENT)));
-        right_spans.push(Span::raw(" "));
-    } else if state.view_diff_state != ViewDiffState::Normal
-        && let Some(status) = &state.view_file_status
-    {
-        let color = match status.as_str() {
-            s if s.starts_with("Staged") => theme::STAGED,
-            s if s.starts_with("Unstaged") => theme::UNSTAGED,
-            s if s.starts_with("Untracked") => theme::UNTRACKED,
-            _ => theme::MUTED,
-        };
-        let text = format!(" {} ", status);
-        right_width += text.width() + 1;
-        right_spans.push(Span::styled(text, theme::mode_badge_style(color)));
-        right_spans.push(Span::raw(" "));
+        right_width += "log".width() + 3;
+        right_spans.push(Span::styled("log", theme::mode_style()));
+        right_spans.push(Span::styled(" · ", theme::muted_style()));
+    } else if state.view_diff_state != ViewDiffState::Normal {
+        right_width += "diff".width() + 3;
+        right_spans.push(Span::styled("diff", theme::mode_style()));
+        right_spans.push(Span::styled(" · ", theme::muted_style()));
+    } else {
+        right_width += "view".width() + 3;
+        right_spans.push(Span::styled("view", theme::mode_style()));
+        right_spans.push(Span::styled(" · ", theme::muted_style()));
     }
 
     if !state.view_wrap {
-        let text = " NOWRAP ";
-        right_width += text.width() + 1;
-        right_spans.push(Span::styled(
-            text,
-            Style::new()
-                .fg(theme::MUTED)
-                .bg(theme::HEADER_BADGE_BG)
-                .add_modifier(Modifier::BOLD),
-        ));
-        right_spans.push(Span::raw(" "));
+        right_width += "nowrap".width() + 3;
+        right_spans.push(Span::styled("nowrap", theme::muted_style()));
+        right_spans.push(Span::styled(" · ", theme::muted_style()));
     }
 
-    let pct = if line_count == 0 {
-        100
-    } else {
-        (state.view_scroll.min(state.view_max_scroll) * 100)
-            .checked_div(state.view_max_scroll)
-            .unwrap_or(100)
-            .min(100)
-    };
     let pos_label = if state.view_is_binary {
         "BINARY".to_string()
     } else if line_count == 0 {
         "Empty".to_string()
     } else if is_log_view {
         let noun = if line_count == 1 { "commit" } else { "commits" };
-        format!("{} {} · {}%", line_count, noun, pct)
+        format!("{} {}", line_count, noun)
     } else {
-        format!("{} lines · {}%", line_count, pct)
+        format!("{} lines", line_count)
     };
     right_width += pos_label.width() + 1;
     right_spans.push(Span::styled(pos_label, theme::subtle_style()));
     right_spans.push(Span::raw(" "));
 
     let raw_path = theme::shorten_path(&state.view_path);
-    let path_budget = (area.width as usize).saturating_sub(right_width + 6);
+    let path_budget = (area.width as usize).saturating_sub(right_width + 2);
     let display_path = theme::truncate_left(&raw_path, path_budget);
     let left_title = Line::from(vec![
         Span::raw(" "),
@@ -233,20 +219,20 @@ pub(super) fn render_view(frame: &mut Frame, state: &mut AppState) {
         Span::raw(" "),
     ]);
 
-    let border_color = if show_top_bar {
+    let hairline = if show_top_bar {
         theme::ACCENT_DIM
     } else {
         theme::BORDER
     };
 
-    let block = make_frame_block(
+    render_chrome(
+        frame,
+        area,
         left_title,
         Line::from(right_spans),
         &shortcuts,
-        area.width,
-        border_color,
+        hairline,
     );
-    frame.render_widget(block, area);
 }
 
 fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
@@ -278,7 +264,6 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
         }
 
         struct DiffRawRow<'a> {
-            logical_idx: usize,
             old_num: Option<usize>,
             new_num: Option<usize>,
             display: &'a str,
@@ -292,7 +277,7 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
         let mut new_cur: Option<usize> = None;
         let mut max_num: usize = 0;
 
-        for (logical_idx, line) in state.view_content.lines().enumerate() {
+        for line in state.view_content.lines() {
             let display = if line.is_empty() { " " } else { line };
             let base_style = theme::diff_line_style(display);
 
@@ -343,7 +328,6 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
             };
 
             raw_rows.push(DiffRawRow {
-                logical_idx,
                 old_num: old_n,
                 new_num: new_n,
                 display,
@@ -364,16 +348,33 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
         let content_width = (area.width as usize).saturating_sub(gutter_w + 1);
 
         let pending_target = state.view_pending_line.take();
+        let target_line = pending_target.map(|idx| idx + 1);
         let mut resolved_scroll: Option<usize> = None;
+        let mut old_line_fallback: Option<usize> = None;
+        let mut nearest_scroll: Option<(usize, usize)> = None;
         let mut visual_lines: Vec<DiffVisualLine> = Vec::new();
         let mut max_line_w = 0usize;
 
         for row in raw_rows {
-            if let Some(target) = pending_target
+            let row_start = visual_lines.len();
+            if let Some(line) = target_line
                 && resolved_scroll.is_none()
-                && row.logical_idx >= target
+                && row.new_num == Some(line)
             {
-                resolved_scroll = Some(visual_lines.len());
+                resolved_scroll = Some(row_start);
+            } else if let Some(line) = target_line
+                && old_line_fallback.is_none()
+                && row.old_num == Some(line)
+            {
+                old_line_fallback = Some(row_start);
+            }
+            if let Some(line) = target_line
+                && let Some(shown) = row.new_num.or(row.old_num)
+            {
+                let dist = shown.abs_diff(line);
+                if nearest_scroll.is_none_or(|(best, _)| dist < best) {
+                    nearest_scroll = Some((dist, row_start));
+                }
             }
             if state.view_wrap {
                 for (i, (chunk, _)) in theme::wrap_line_by_width(row.display, content_width)
@@ -418,10 +419,13 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
         let total_visual = visual_lines.len();
         let max_scroll = total_visual.saturating_sub(visible_height);
         state.view_max_scroll = max_scroll;
-        if let Some(target_row) = resolved_scroll {
+        if let Some(target_row) = resolved_scroll
+            .or(old_line_fallback)
+            .or(nearest_scroll.map(|(_, row)| row))
+        {
             state.view_scroll = target_row;
         } else if pending_target.is_some() {
-            state.view_scroll = max_scroll;
+            state.view_scroll = 0;
         }
         let clamped_scroll = state.view_scroll.min(max_scroll);
         state.view_scroll = clamped_scroll;
@@ -843,6 +847,61 @@ fn format_log_ref(raw: &str) -> (String, Color) {
     (label, color)
 }
 
+fn diff_max_file_line(content: &str) -> usize {
+    let mut old_cur: Option<usize> = None;
+    let mut new_cur: Option<usize> = None;
+    let mut max_num = 0usize;
+
+    for line in content.lines() {
+        let display = if line.is_empty() { " " } else { line };
+        if let Some((old, new)) = parse_hunk_header(display) {
+            old_cur = Some(old);
+            new_cur = Some(new);
+            max_num = max_num.max(old).max(new);
+        } else if display.starts_with('+') && !display.starts_with("+++") {
+            if let Some(v) = new_cur.as_mut() {
+                max_num = max_num.max(*v);
+                *v += 1;
+            }
+        } else if display.starts_with('-') && !display.starts_with("---") {
+            if let Some(v) = old_cur.as_mut() {
+                max_num = max_num.max(*v);
+                *v += 1;
+            }
+        } else if !display.starts_with("+++")
+            && !display.starts_with("---")
+            && !display.starts_with("diff ")
+            && !display.starts_with("index ")
+            && !display.starts_with('\\')
+        {
+            if let Some(v) = old_cur.as_mut() {
+                max_num = max_num.max(*v);
+                *v += 1;
+            }
+            if let Some(v) = new_cur.as_mut() {
+                max_num = max_num.max(*v);
+                *v += 1;
+            }
+        }
+    }
+
+    max_num
+}
+
+fn push_header_status(
+    spans: &mut Vec<Span<'static>>,
+    width: &mut usize,
+    label: &str,
+    color: Color,
+) {
+    *width += label.width() + 3;
+    spans.push(Span::styled(
+        label.to_string(),
+        theme::mode_badge_style(color),
+    ));
+    spans.push(Span::styled(" · ", theme::muted_style()));
+}
+
 fn view_shortcuts(state: &AppState) -> Vec<(&'static str, &'static str)> {
     if state.goto_line_active {
         return vec![("Enter", "Jump"), ("Esc", "Cancel")];
@@ -861,7 +920,13 @@ fn view_shortcuts(state: &AppState) -> Vec<(&'static str, &'static str)> {
         shortcuts.push(("←→", "Pan"));
     }
     shortcuts.push(("w", if state.view_wrap { "Unwrap" } else { "Wrap" }));
-    shortcuts.push(("Ctrl+G", "Line"));
+    let is_combined = state
+        .view_file_status
+        .as_deref()
+        .is_some_and(|s| s.ends_with("(All)"));
+    if !is_combined {
+        shortcuts.push(("Ctrl+G", "Line"));
+    }
     let is_readonly = state
         .view_file_status
         .as_deref()
@@ -881,25 +946,11 @@ fn view_shortcuts(state: &AppState) -> Vec<(&'static str, &'static str)> {
             }
         } else {
             match state.view_diff_state {
-                ViewDiffState::Normal => {
-                    if state.view_has_unstaged {
-                        "Unstaged"
-                    } else if state.view_has_staged {
-                        "Staged"
-                    } else if state.view_is_untracked {
-                        "Untracked"
-                    } else {
-                        "Diff"
-                    }
+                ViewDiffState::Normal => "Diff",
+                ViewDiffState::Unstaged if state.view_has_staged => "Diff",
+                ViewDiffState::Unstaged | ViewDiffState::Staged | ViewDiffState::Untracked => {
+                    "File"
                 }
-                ViewDiffState::Unstaged => {
-                    if state.view_has_staged {
-                        "Staged"
-                    } else {
-                        "File"
-                    }
-                }
-                ViewDiffState::Staged | ViewDiffState::Untracked => "File",
             }
         };
         shortcuts.push(("g", g_label));

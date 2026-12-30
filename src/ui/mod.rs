@@ -9,7 +9,7 @@ use ratatui::{
     layout::{Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph},
+    widgets::{Clear, Paragraph},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -33,38 +33,134 @@ pub fn render(frame: &mut Frame, state: &mut AppState) {
     }
 }
 
-/// Build the outer rounded frame block with left/right top titles and a width-safe bottom help bar.
-pub(super) fn make_frame_block<'a>(
+pub(super) fn chrome_inner(area: Rect) -> Rect {
+    if area.height >= 5 {
+        Rect {
+            x: area.x,
+            y: area.y + 2,
+            width: area.width,
+            height: area.height.saturating_sub(4),
+        }
+    } else {
+        Rect {
+            x: area.x,
+            y: area.y.saturating_add(1),
+            width: area.width,
+            height: area.height.saturating_sub(2),
+        }
+    }
+}
+
+/// Draw an open header, hairlines, and footer. Returns the content rect between the rules.
+pub(super) fn render_chrome<'a>(
+    frame: &mut Frame,
+    area: Rect,
     left_title: Line<'a>,
     right_title: Line<'a>,
     shortcuts: &[(&'a str, &'a str)],
-    total_width: u16,
-    border_color: Color,
-) -> Block<'a> {
-    let help_line = build_help_line(shortcuts, total_width.saturating_sub(4) as usize);
-    Block::new()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(border_color))
-        .title_top(left_title.left_aligned())
-        .title_top(right_title.right_aligned())
-        .title_bottom(help_line.left_aligned())
+    hairline: Color,
+) -> Rect {
+    if area.width == 0 || area.height == 0 {
+        return area;
+    }
+
+    render_header_row(
+        frame,
+        Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: 1,
+        },
+        left_title,
+        right_title,
+    );
+
+    let show_rules = area.height >= 5;
+    if show_rules {
+        render_hairline(
+            frame,
+            Rect {
+                x: area.x,
+                y: area.y + 1,
+                width: area.width,
+                height: 1,
+            },
+            hairline,
+        );
+        render_hairline(
+            frame,
+            Rect {
+                x: area.x,
+                y: area.y + area.height - 2,
+                width: area.width,
+                height: 1,
+            },
+            hairline,
+        );
+    }
+
+    let help_line = build_help_line(shortcuts, area.width.saturating_sub(1) as usize);
+    frame.render_widget(
+        Paragraph::new(help_line),
+        Rect {
+            x: area.x,
+            y: area.y + area.height - 1,
+            width: area.width,
+            height: 1,
+        },
+    );
+
+    chrome_inner(area)
 }
 
-pub(super) fn build_help_line<'a>(shortcuts: &[(&'a str, &'a str)], max_width: usize) -> Line<'a> {
-    let mut spans: Vec<Span<'a>> = vec![Span::raw(" ")];
+fn line_width(line: &Line<'_>) -> usize {
+    line.spans.iter().map(|span| span.content.width()).sum()
+}
+
+fn render_header_row(frame: &mut Frame, area: Rect, left_title: Line<'_>, right_title: Line<'_>) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let right_w = line_width(&right_title).min(area.width as usize);
+    frame.render_widget(Paragraph::new(left_title), area);
+    if right_w == 0 {
+        return;
+    }
+
+    let right_area = Rect {
+        x: area.x + area.width.saturating_sub(right_w as u16),
+        y: area.y,
+        width: right_w as u16,
+        height: 1,
+    };
+    frame.render_widget(Paragraph::new(right_title), right_area);
+}
+
+fn render_hairline(frame: &mut Frame, area: Rect, color: Color) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let line = "─".repeat(area.width as usize);
+    frame.render_widget(Paragraph::new(line).style(Style::new().fg(color)), area);
+}
+
+pub(super) fn build_help_line(shortcuts: &[(&str, &str)], max_width: usize) -> Line<'static> {
+    let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
     let mut used_width = 1usize;
 
     for (i, &(key, label)) in shortcuts.iter().enumerate() {
-        let sep_w = if i > 0 { 2 } else { 0 };
+        let label = label.to_ascii_lowercase();
+        let sep_w = if i > 0 { 3 } else { 0 };
         let item_w = sep_w + key.width() + 1 + label.width();
         if used_width + item_w + 1 > max_width {
             break;
         }
         if i > 0 {
-            spans.push(Span::raw("  "));
+            spans.push(Span::raw("   "));
         }
-        spans.push(Span::styled(key, theme::key_style()));
+        spans.push(Span::styled(key.to_string(), theme::key_style()));
         spans.push(Span::raw(" "));
         spans.push(Span::styled(label, theme::key_desc_style()));
         used_width += item_w;
@@ -101,7 +197,7 @@ pub(super) fn render_scrollbar(frame: &mut Frame, area: Rect, total: usize, offs
         let style = if is_thumb {
             Style::new().fg(theme::ACCENT_DIM)
         } else {
-            Style::new().fg(Color::Indexed(238))
+            Style::new().fg(theme::SCROLL_TRACK_FG)
         };
         if let Some(cell) = buf.cell_mut((x, y)) {
             cell.set_symbol(symbol).set_style(style);
@@ -114,18 +210,14 @@ pub(super) fn render_divider(frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(line).style(theme::border_style()), area);
 }
 
-/// Add 1-row top & bottom breathing room inside the outer frame on normal-sized terminals.
-pub(super) fn apply_vertical_padding(inner: Rect) -> Rect {
-    if inner.height >= 8 {
-        Rect {
-            x: inner.x,
-            y: inner.y + 1,
-            width: inner.width,
-            height: inner.height - 2,
-        }
-    } else {
-        inner
-    }
+pub(super) fn render_status_bar(frame: &mut Frame, area: Rect, text: impl Into<String>, fg: Color) {
+    let text = text.into();
+    let pad = (area.width as usize).saturating_sub(text.width());
+    let line = Line::from(vec![
+        Span::styled(text, theme::status_bar_style(fg)),
+        Span::styled(" ".repeat(pad), Style::new().bg(theme::STATUS_BG)),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 pub(super) fn input_window(text: &str, cursor_char: usize, max_width: usize) -> (String, usize) {
@@ -223,8 +315,8 @@ pub(super) fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
     Some((old_start, new_start))
 }
 
-pub(super) fn badge_span(label: &str, style: Style) -> Span<'static> {
-    Span::styled(format!(" {} ", label), style)
+pub(super) fn meta_span(label: &str, style: Style) -> Span<'static> {
+    Span::styled(label.to_string(), style)
 }
 
 pub(super) fn split_dir_and_name(path_str: &str) -> (&str, &str) {

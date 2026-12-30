@@ -3,13 +3,14 @@
 Minimal, fast terminal file explorer — navigate directories, view files and diffs inline with live search, and edit directly inside `peek` (or delegate to `$EDITOR` / `microsoft/edit`).
 
 ```
-╭─ ~/projects ──────────────────────────── [main]  BROWSE  1/3 ─╮
-│                                                               │
-│ ▌ ▸ src/                                                      │
-│     Cargo.toml                                          182 B │
-│     README.md                                          5.0 KB │
-│                                                               │
-╰─ ↑↓ Move  Enter Open  e Edit  E Ext  g Git  f Files  / Text ──╯
+ ~/projects                                          main · browse · 1/3
+ ───────────────────────────────────────────────────────────────────────
+ ▌ ▸ src/
+     Cargo.toml                                                182 B
+     README.md                                                5.0 KB
+
+ ───────────────────────────────────────────────────────────────────────
+ ↑↓ move   enter open   e edit   E ext   g git   f files   / text
 ```
 
 ## Install
@@ -116,16 +117,16 @@ peek --version          # show version
 - **Repo text search** (`/` in browse): live results via `rg`, includes non-ignored dotfiles (excludes `.git/`), respects `.gitignore` and Win/macOS `.` OS-hidden toggle.
 - **In-file search** (`/` in viewer): live substring match, `↑`/`↓` cycle results, highlighted in yellow.
 - Press `Enter` on a repo text search result to open the file at the matching line with the query pre-filled.
-- While typing a query, press **`Alt+c`** to toggle case sensitivity (`[Aa]`) and **`Alt+w`** to toggle whole-word matching (`[Ww]`). Active toggles shown in yellow in the search header.
+- While typing a query, press **`Alt+c`** to toggle case sensitivity (`aa`) and **`Alt+w`** to toggle whole-word matching (`ww`). Active toggles shown in the accent color in the search header.
 
 ## Viewer
 
 - Inline file viewer with line numbers, dual `old`/`new` diff line numbers, and Unicode-safe wrapping.
-- Press `w` to toggle soft-wrap (`NOWRAP` badge) and use `←`/`→` (`h`/`l`) to pan horizontally.
+- Press `w` to toggle soft-wrap (`nowrap` in the header) and use `←`/`→` (`h`/`l`) to pan horizontally.
 - Truncates at 100 KB with a dedicated bottom notice bar. Binary files detected and flagged.
 - Continuation lines show blank padding instead of repeating the line number.
 - Press `Ctrl+G` (or `:` in viewer) to jump to a specific line number (or `line[:col]` in Quick Edit).
-- **Side-by-side preview** (Browse & Git status, terminal width ≥ 100 cols): press `→` on a file to open a read-only preview pane (38/62 split), press `→` again to focus it (highlighted `FILE`/`DIFF` badge) for `↑`/`↓`/`PgUp`/`PgDn` and `←`/`→` scrolling. `Esc` (or `←` at column 0) returns to the list; `←` on the list closes it. On narrow terminals, `→` opens full View/Diff directly.
+- **Side-by-side preview** (Browse & Git status, terminal width ≥ 100 cols): press `→` on a file to open a read-only preview pane (38/62 split), press `→` again to focus it (filename uses the Git status color, or blue if unchanged; `file`/`diff` stays muted) for `↑`/`↓`/`PgUp`/`PgDn` and `←`/`→` scrolling. `Esc` (or `←` at column 0) returns to the list; `←` on the list closes it. On narrow terminals, `→` opens full View/Diff directly.
 
 ## Git Integration
 

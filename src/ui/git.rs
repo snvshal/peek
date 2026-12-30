@@ -1,7 +1,7 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{List, ListItem, Paragraph},
 };
@@ -13,7 +13,7 @@ use crate::theme;
 use super::browse::render_file_input_bar;
 use super::preview::{preview_focused_shortcuts, render_preview_pane};
 use super::{
-    apply_vertical_padding, badge_span, make_frame_block, render_divider, render_scrollbar,
+    meta_span, render_chrome, render_divider, render_scrollbar, render_status_bar,
     split_dir_and_name,
 };
 
@@ -94,19 +94,18 @@ pub(super) fn render_git_status(frame: &mut Frame, state: &mut AppState) {
     let mut right_width = 1usize;
     if let Some(branch) = state.git_branch.as_ref() {
         let label = theme::truncate_right(branch, 16);
-        let text = format!(" {} ", label);
-        right_width += text.width() + 1;
-        right_spans.push(Span::styled(text, theme::branch_style()));
-        right_spans.push(Span::raw(" "));
+        right_width += label.width() + 3;
+        right_spans.push(Span::styled(label, theme::branch_style()));
+        right_spans.push(Span::styled(" · ", theme::muted_style()));
     }
-    right_width += " GIT ".width() + 1 + count_label.width() + 1;
-    right_spans.push(badge_span("GIT", theme::mode_badge_style(theme::STAGED)));
-    right_spans.push(Span::raw(" "));
+    right_width += "git".width() + 3 + count_label.width() + 1;
+    right_spans.push(meta_span("git", theme::mode_style()));
+    right_spans.push(Span::styled(" · ", theme::muted_style()));
     right_spans.push(Span::styled(count_label, theme::subtle_style()));
     right_spans.push(Span::raw(" "));
 
     let raw_path = theme::shorten_path(&state.root_path);
-    let path_budget = (area.width as usize).saturating_sub(right_width + 6);
+    let path_budget = (area.width as usize).saturating_sub(right_width + 2);
     let display_path = theme::truncate_left(&raw_path, path_budget);
     let left_title = Line::from(vec![
         Span::raw(" "),
@@ -114,34 +113,18 @@ pub(super) fn render_git_status(frame: &mut Frame, state: &mut AppState) {
         Span::raw(" "),
     ]);
 
-    let block = make_frame_block(
+    let inner = render_chrome(
+        frame,
+        area,
         left_title,
         Line::from(right_spans),
         &shortcuts,
-        area.width,
         if is_commit_prompt {
             theme::ACCENT_DIM
         } else {
             theme::BORDER
         },
     );
-    let raw_inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let inner = if is_commit_prompt {
-        if raw_inner.height >= 8 {
-            Rect {
-                x: raw_inner.x,
-                y: raw_inner.y,
-                width: raw_inner.width,
-                height: raw_inner.height - 1,
-            }
-        } else {
-            raw_inner
-        }
-    } else {
-        apply_vertical_padding(raw_inner)
-    };
 
     if inner.height == 0 || inner.width == 0 {
         return;
@@ -367,17 +350,6 @@ pub(super) fn render_git_status(frame: &mut Frame, state: &mut AppState) {
                 theme::BRANCH,
             )
         };
-        let pad = (bar_area.width as usize).saturating_sub(text.width());
-        let line = Line::from(vec![
-            Span::styled(
-                text,
-                Style::new()
-                    .bg(Color::Indexed(236))
-                    .fg(fg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ".repeat(pad), Style::new().bg(Color::Indexed(236))),
-        ]);
-        frame.render_widget(Paragraph::new(line), bar_area);
+        render_status_bar(frame, bar_area, text, fg);
     }
 }
