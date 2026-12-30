@@ -23,7 +23,7 @@ use super::{
 
 pub(super) fn render_view(frame: &mut Frame, state: &mut AppState) {
     let area = frame.area();
-    let raw_inner = chrome_inner(area);
+    let inner = chrome_inner(area);
 
     let show_goto_bar = state.goto_line_active;
     let show_search_bar = !show_goto_bar && state.search_mode == SearchMode::InFile;
@@ -31,8 +31,6 @@ pub(super) fn render_view(frame: &mut Frame, state: &mut AppState) {
     let show_trunc_bar = state.view_truncated;
     let show_error_bar = state.error_message.is_some();
     let show_notice_bar = state.view_update_notice.is_some() || state.status_notice.is_some();
-
-    let inner = raw_inner;
 
     if inner.height > 0 && inner.width > 0 {
         let mut constraints = Vec::new();
@@ -52,16 +50,26 @@ pub(super) fn render_view(frame: &mut Frame, state: &mut AppState) {
         let chunks = Layout::vertical(constraints).split(inner);
         let mut idx = 0;
 
-        if has_top_bar {
+        let top_bar_areas = if has_top_bar {
+            let input_area = chunks[idx];
+            let divider_area = chunks[idx + 1];
+            idx += 2;
+            Some((input_area, divider_area))
+        } else {
+            None
+        };
+
+        let content_area = chunks[idx];
+        idx += 1;
+
+        let diff_max_line = render_view_content(frame, content_area, state);
+
+        if let Some((input_area, divider_area)) = top_bar_areas {
             if show_goto_bar {
-                let total = if state.view_diff_state != ViewDiffState::Normal {
-                    diff_max_file_line(&state.view_content)
-                } else {
-                    state.view_line_count
-                };
+                let total = diff_max_line.unwrap_or(state.view_line_count);
                 render_goto_line_bar(
                     frame,
-                    chunks[idx],
+                    input_area,
                     &state.goto_line_query,
                     state.goto_line_cursor,
                     total,
@@ -78,7 +86,7 @@ pub(super) fn render_view(frame: &mut Frame, state: &mut AppState) {
                 };
                 render_search_input_bar(
                     frame,
-                    chunks[idx],
+                    input_area,
                     " Find: ",
                     &state.search_query,
                     state.search_cursor,
@@ -88,15 +96,8 @@ pub(super) fn render_view(frame: &mut Frame, state: &mut AppState) {
                     true,
                 );
             }
-            idx += 1;
-            render_divider(frame, chunks[idx]);
-            idx += 1;
+            render_divider(frame, divider_area);
         }
-
-        let content_area = chunks[idx];
-        idx += 1;
-
-        render_view_content(frame, content_area, state);
 
         if has_bottom_bar && idx < chunks.len() {
             let bar_area = chunks[idx];
@@ -235,7 +236,7 @@ pub(super) fn render_view(frame: &mut Frame, state: &mut AppState) {
     );
 }
 
-fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
+fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) -> Option<usize> {
     if state.view_is_binary {
         state.view_max_scroll = 0;
         let msg = Line::from(vec![
@@ -243,13 +244,13 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
             Span::styled("(binary file — cannot preview)", theme::error_style()),
         ]);
         frame.render_widget(Paragraph::new(msg), area);
-        return;
+        return None;
     }
 
     let visible_height = area.height as usize;
     if visible_height == 0 || area.width == 0 {
         state.view_max_scroll = 0;
-        return;
+        return None;
     }
 
     if state.view_diff_state != ViewDiffState::Normal {
@@ -263,79 +264,7 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
             show_nums: bool,
         }
 
-        struct DiffRawRow<'a> {
-            old_num: Option<usize>,
-            new_num: Option<usize>,
-            display: &'a str,
-            style: Style,
-            gutter_char: &'static str,
-            gutter_color: Color,
-        }
-
-        let mut raw_rows: Vec<DiffRawRow> = Vec::new();
-        let mut old_cur: Option<usize> = None;
-        let mut new_cur: Option<usize> = None;
-        let mut max_num: usize = 0;
-
-        for line in state.view_content.lines() {
-            let display = if line.is_empty() { " " } else { line };
-            let base_style = theme::diff_line_style(display);
-
-            let (old_n, new_n, g_char, g_color) = if let Some((o, n)) = parse_hunk_header(display) {
-                old_cur = Some(o);
-                new_cur = Some(n);
-                max_num = max_num.max(o).max(n);
-                (None, None, "│", theme::DIFF_HUNK)
-            } else if display.starts_with("+++")
-                || display.starts_with("---")
-                || display.starts_with("diff ")
-                || display.starts_with("index ")
-                || display.starts_with("new file mode")
-                || display.starts_with("deleted file mode")
-                || display.starts_with("similarity index")
-                || display.starts_with("rename ")
-                || display.contains("changes in Git")
-            {
-                (None, None, " ", theme::BORDER)
-            } else if display.starts_with('+') {
-                let n = new_cur;
-                if let Some(v) = new_cur.as_mut() {
-                    max_num = max_num.max(*v);
-                    *v += 1;
-                }
-                (None, n, "▌", theme::DIFF_ADD)
-            } else if display.starts_with('-') {
-                let o = old_cur;
-                if let Some(v) = old_cur.as_mut() {
-                    max_num = max_num.max(*v);
-                    *v += 1;
-                }
-                (o, None, "▌", theme::DIFF_DEL)
-            } else if display.starts_with('\\') {
-                (None, None, " ", theme::BORDER)
-            } else {
-                let o = old_cur;
-                let n = new_cur;
-                if let Some(v) = old_cur.as_mut() {
-                    max_num = max_num.max(*v);
-                    *v += 1;
-                }
-                if let Some(v) = new_cur.as_mut() {
-                    max_num = max_num.max(*v);
-                    *v += 1;
-                }
-                (o, n, " ", theme::BORDER)
-            };
-
-            raw_rows.push(DiffRawRow {
-                old_num: old_n,
-                new_num: new_n,
-                display,
-                style: base_style,
-                gutter_char: g_char,
-                gutter_color: g_color,
-            });
-        }
+        let (raw_rows, max_num) = parse_diff_rows(&state.view_content);
 
         let num_w = max_num.to_string().len().clamp(2, 5);
         let has_numbers = max_num > 0;
@@ -492,7 +421,7 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
         if has_scrollbar {
             render_scrollbar(frame, area, total_visual, clamped_scroll);
         }
-        return;
+        return Some(max_num);
     }
 
     // Git log view: no fake line-number gutter, theme-colored columns (hash, date, author, message)
@@ -662,7 +591,7 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
         if has_scrollbar {
             render_scrollbar(frame, area, total_visual, clamped_scroll);
         }
-        return;
+        return None;
     }
 
     // Normal file viewer with line numbers & match highlighting
@@ -832,6 +761,7 @@ fn render_view_content(frame: &mut Frame, area: Rect, state: &mut AppState) {
     if has_scrollbar {
         render_scrollbar(frame, area, total_visual, clamped_scroll);
     }
+    None
 }
 
 /// Format a `--decorate=full` ref into its short display label and theme color.
@@ -847,33 +777,59 @@ fn format_log_ref(raw: &str) -> (String, Color) {
     (label, color)
 }
 
-fn diff_max_file_line(content: &str) -> usize {
+struct DiffRawRow<'a> {
+    old_num: Option<usize>,
+    new_num: Option<usize>,
+    display: &'a str,
+    style: Style,
+    gutter_char: &'static str,
+    gutter_color: Color,
+}
+
+fn parse_diff_rows(content: &str) -> (Vec<DiffRawRow<'_>>, usize) {
+    let mut raw_rows: Vec<DiffRawRow<'_>> = Vec::new();
     let mut old_cur: Option<usize> = None;
     let mut new_cur: Option<usize> = None;
-    let mut max_num = 0usize;
+    let mut max_num: usize = 0;
 
     for line in content.lines() {
         let display = if line.is_empty() { " " } else { line };
-        if let Some((old, new)) = parse_hunk_header(display) {
-            old_cur = Some(old);
-            new_cur = Some(new);
-            max_num = max_num.max(old).max(new);
-        } else if display.starts_with('+') && !display.starts_with("+++") {
-            if let Some(v) = new_cur.as_mut() {
-                max_num = max_num.max(*v);
-                *v += 1;
-            }
-        } else if display.starts_with('-') && !display.starts_with("---") {
-            if let Some(v) = old_cur.as_mut() {
-                max_num = max_num.max(*v);
-                *v += 1;
-            }
-        } else if !display.starts_with("+++")
-            && !display.starts_with("---")
-            && !display.starts_with("diff ")
-            && !display.starts_with("index ")
-            && !display.starts_with('\\')
+        let base_style = theme::diff_line_style(display);
+
+        let (old_n, new_n, g_char, g_color) = if let Some((o, n)) = parse_hunk_header(display) {
+            old_cur = Some(o);
+            new_cur = Some(n);
+            (None, None, "│", theme::DIFF_HUNK)
+        } else if display.starts_with("+++")
+            || display.starts_with("---")
+            || display.starts_with("diff ")
+            || display.starts_with("index ")
+            || display.starts_with("new file mode")
+            || display.starts_with("deleted file mode")
+            || display.starts_with("similarity index")
+            || display.starts_with("rename ")
+            || display.contains("changes in Git")
         {
+            (None, None, " ", theme::BORDER)
+        } else if display.starts_with('+') {
+            let n = new_cur;
+            if let Some(v) = new_cur.as_mut() {
+                max_num = max_num.max(*v);
+                *v += 1;
+            }
+            (None, n, "▌", theme::DIFF_ADD)
+        } else if display.starts_with('-') {
+            let o = old_cur;
+            if let Some(v) = old_cur.as_mut() {
+                max_num = max_num.max(*v);
+                *v += 1;
+            }
+            (o, None, "▌", theme::DIFF_DEL)
+        } else if display.starts_with('\\') {
+            (None, None, " ", theme::BORDER)
+        } else {
+            let o = old_cur;
+            let n = new_cur;
             if let Some(v) = old_cur.as_mut() {
                 max_num = max_num.max(*v);
                 *v += 1;
@@ -882,10 +838,20 @@ fn diff_max_file_line(content: &str) -> usize {
                 max_num = max_num.max(*v);
                 *v += 1;
             }
-        }
+            (o, n, " ", theme::BORDER)
+        };
+
+        raw_rows.push(DiffRawRow {
+            old_num: old_n,
+            new_num: new_n,
+            display,
+            style: base_style,
+            gutter_char: g_char,
+            gutter_color: g_color,
+        });
     }
 
-    max_num
+    (raw_rows, max_num)
 }
 
 fn push_header_status(
@@ -970,8 +936,17 @@ fn view_shortcuts(state: &AppState) -> Vec<(&'static str, &'static str)> {
 
 #[cfg(test)]
 mod tests {
-    use super::format_log_ref;
+    use super::{format_log_ref, parse_diff_rows};
     use crate::theme;
+
+    #[test]
+    fn parse_diff_rows_max_num_ignores_empty_hunk_headers() {
+        let diff = "diff --git a/a.rs b/a.rs\n@@ -10,0 +11,0 @@\n";
+        assert_eq!(parse_diff_rows(diff).1, 0);
+
+        let diff2 = "diff --git a/a.rs b/a.rs\n@@ -10,1 +10,2 @@\n line10\n+line11\n";
+        assert_eq!(parse_diff_rows(diff2).1, 11);
+    }
 
     #[test]
     fn format_log_ref_distinguishes_local_slash_branch_from_remote() {

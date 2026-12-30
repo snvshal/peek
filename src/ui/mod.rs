@@ -124,13 +124,22 @@ fn render_header_row(frame: &mut Frame, area: Rect, left_title: Line<'_>, right_
     }
 
     let right_w = line_width(&right_title).min(area.width as usize);
-    frame.render_widget(Paragraph::new(left_title), area);
+    let left_w = area.width.saturating_sub(right_w as u16);
+    if left_w > 0 {
+        let left_area = Rect {
+            x: area.x,
+            y: area.y,
+            width: left_w,
+            height: 1,
+        };
+        frame.render_widget(Paragraph::new(left_title), left_area);
+    }
     if right_w == 0 {
         return;
     }
 
     let right_area = Rect {
-        x: area.x + area.width.saturating_sub(right_w as u16),
+        x: area.x + left_w,
         y: area.y,
         width: right_w as u16,
         height: 1,
