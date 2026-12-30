@@ -1,6 +1,6 @@
 [package]
 name = "peek"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Minimal, fast terminal file explorer with inline viewer, Quick Edit, and Git integration"
 license = "MIT"
