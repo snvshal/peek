@@ -7,10 +7,46 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::state::AppState;
+use crate::state::{AppState, BrowseGitMark, GitCategory, PreviewTarget};
 use crate::theme;
 
 use super::{render_divider, render_scrollbar};
+
+fn preview_title_style(state: &AppState, focused: bool) -> Style {
+    if !focused {
+        return theme::text_style();
+    }
+    match &state.preview.target {
+        Some(PreviewTarget::GitDiff { category, .. }) => {
+            let color = match category {
+                GitCategory::Staged => theme::STAGED,
+                GitCategory::Unstaged => theme::UNSTAGED,
+                GitCategory::Untracked => theme::UNTRACKED,
+                GitCategory::Header => theme::PREVIEW_TITLE,
+            };
+            Style::new().fg(color).add_modifier(Modifier::BOLD)
+        }
+        Some(PreviewTarget::File(path)) => {
+            let color = path
+                .strip_prefix(&state.current_path)
+                .ok()
+                .and_then(|rel| {
+                    let key = rel.to_string_lossy().replace('\\', "/");
+                    state.browse_git_marks.get(&key).copied()
+                })
+                .map(|mark| match mark {
+                    BrowseGitMark::Staged => theme::STAGED,
+                    BrowseGitMark::Unstaged => theme::UNSTAGED,
+                    BrowseGitMark::Untracked => theme::UNTRACKED,
+                })
+                .unwrap_or(theme::PREVIEW_TITLE);
+            Style::new().fg(color).add_modifier(Modifier::BOLD)
+        }
+        None => Style::new()
+            .fg(theme::PREVIEW_TITLE)
+            .add_modifier(Modifier::BOLD),
+    }
+}
 
 pub(super) fn preview_focused_shortcuts(state: &AppState) -> Vec<(&'static str, &'static str)> {
     if state.preview.hscroll > 0 {
@@ -105,31 +141,32 @@ pub(super) fn render_preview_pane(frame: &mut Frame, area: Rect, state: &mut App
 
     // Header row: [title]  [DIFF/FILE]  [truncated]
     let badge_text = if state.preview.is_diff {
-        " DIFF "
+        "diff"
     } else if state.preview.target.is_some() {
-        " FILE "
+        "file"
     } else {
         ""
     };
     let trunc_text = if state.preview.truncated {
-        " 100 KB cap "
+        "100 KB cap"
     } else {
         ""
     };
-    let right_w = badge_text.width() + trunc_text.width() + 2;
+    let right_w = badge_text.width()
+        + trunc_text.width()
+        + if !badge_text.is_empty() && !trunc_text.is_empty() {
+            3
+        } else {
+            0
+        }
+        + 2;
     let title_budget = (chunks[0].width as usize).saturating_sub(right_w + 2);
     let display_title = if state.preview.title.is_empty() {
-        "Preview".to_string()
+        "preview".to_string()
     } else {
         theme::truncate_right(&state.preview.title, title_budget)
     };
-    let title_style = if focused {
-        Style::new()
-            .fg(theme::SELECT_FG)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        theme::accent_style()
-    };
+    let title_style = preview_title_style(state, focused);
     let mut header_spans = vec![Span::raw(" "), Span::styled(display_title, title_style)];
     let used = 1 + header_spans[1].content.width();
     let gap = (chunks[0].width as usize).saturating_sub(used + right_w);
@@ -141,22 +178,12 @@ pub(super) fn render_preview_pane(frame: &mut Frame, area: Rect, state: &mut App
             trunc_text,
             Style::new().fg(theme::BRANCH).add_modifier(Modifier::BOLD),
         ));
+        if !badge_text.is_empty() {
+            header_spans.push(Span::styled(" · ", theme::muted_style()));
+        }
     }
     if !badge_text.is_empty() {
-        let badge_style = if focused {
-            theme::mode_badge_style(theme::MATCH_ACTIVE_BG)
-        } else {
-            let color = if state.preview.is_diff {
-                theme::STAGED
-            } else {
-                theme::MUTED
-            };
-            Style::new()
-                .fg(color)
-                .bg(theme::HEADER_BADGE_BG)
-                .add_modifier(Modifier::BOLD)
-        };
-        header_spans.push(Span::styled(badge_text, badge_style));
+        header_spans.push(Span::styled(badge_text, theme::muted_style()));
         header_spans.push(Span::raw(" "));
     }
     frame.render_widget(Paragraph::new(Line::from(header_spans)), chunks[0]);

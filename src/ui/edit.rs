@@ -1,9 +1,9 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{List, ListItem, Paragraph},
+    widgets::{List, ListItem},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -12,8 +12,8 @@ use crate::theme;
 
 use super::browse::render_search_input_bar;
 use super::{
-    apply_vertical_padding, badge_span, highlight_text, make_frame_block, render_divider,
-    render_goto_line_bar, render_scrollbar, slice_by_display_width, slice_spans_by_display_width,
+    highlight_text, meta_span, render_chrome, render_divider, render_goto_line_bar,
+    render_scrollbar, render_status_bar, slice_by_display_width, slice_spans_by_display_width,
 };
 
 // ---------------------------------------------------------------------------
@@ -53,31 +53,29 @@ pub(super) fn render_edit(frame: &mut Frame, state: &mut AppState) {
 
     let eol_label = buf.line_ending.label();
     let pos_label = format!("Ln {}:{}", buf.cursor_line + 1, buf.cursor_col + 1);
-    let mut right_spans: Vec<Span> = vec![
-        Span::raw(" "),
-        badge_span("EDIT", theme::mode_badge_style(theme::BRANCH)),
-        Span::raw(" "),
-        Span::styled(eol_label, theme::muted_style()),
-        Span::raw("  "),
-        Span::styled(pos_label.clone(), theme::subtle_style()),
-        Span::raw(" "),
-    ];
-    let mut right_width = 1 + " EDIT ".width() + 1 + eol_label.width() + 2 + pos_label.width() + 1;
+    let mut right_spans: Vec<Span> = vec![Span::raw(" ")];
+    let mut right_width = 1usize;
 
     if let Some(branch) = state.git_branch.as_ref()
-        && area.width as usize > right_width + 24
+        && area.width as usize > 48
     {
         let label = theme::truncate_right(branch, 14);
-        let text = format!(" {} ", label);
-        right_width += 1 + text.width();
-        let mut prefix = vec![Span::raw(" "), Span::styled(text, theme::branch_style())];
-        prefix.append(&mut right_spans);
-        right_spans = prefix;
+        right_width += label.width() + 3;
+        right_spans.push(Span::styled(label, theme::branch_style()));
+        right_spans.push(Span::styled(" · ", theme::muted_style()));
     }
+
+    right_width += "edit".width() + 3 + eol_label.width() + 3 + pos_label.width() + 1;
+    right_spans.push(meta_span("edit", theme::mode_style()));
+    right_spans.push(Span::styled(" · ", theme::muted_style()));
+    right_spans.push(Span::styled(eol_label, theme::muted_style()));
+    right_spans.push(Span::styled(" · ", theme::muted_style()));
+    right_spans.push(Span::styled(pos_label.clone(), theme::subtle_style()));
+    right_spans.push(Span::raw(" "));
 
     let raw_path = theme::shorten_path(&buf.path);
     let dirty_extra = if buf.dirty { 2 } else { 0 };
-    let path_budget = (area.width as usize).saturating_sub(right_width + 8 + dirty_extra);
+    let path_budget = (area.width as usize).saturating_sub(right_width + 2 + dirty_extra);
     let display_path = theme::truncate_left(&raw_path, path_budget);
     let mut left_spans = vec![
         Span::raw(" "),
@@ -91,41 +89,25 @@ pub(super) fn render_edit(frame: &mut Frame, state: &mut AppState) {
     }
     left_spans.push(Span::raw(" "));
 
-    let border_color = if buf.confirm_exit {
+    let hairline = if buf.confirm_exit {
         theme::BRANCH
     } else if show_top_bar {
         theme::ACCENT_DIM
     } else {
-        Color::Indexed(179)
+        theme::BORDER
     };
-    let block = make_frame_block(
+    let inner = render_chrome(
+        frame,
+        area,
         Line::from(left_spans),
         Line::from(right_spans),
         &shortcuts,
-        area.width,
-        border_color,
+        hairline,
     );
-    let raw_inner = block.inner(area);
-    frame.render_widget(block, area);
 
-    if raw_inner.height == 0 || raw_inner.width == 0 {
+    if inner.height == 0 || inner.width == 0 {
         return;
     }
-
-    let inner = if show_top_bar {
-        if raw_inner.height >= 8 {
-            Rect {
-                x: raw_inner.x,
-                y: raw_inner.y,
-                width: raw_inner.width,
-                height: raw_inner.height - 1,
-            }
-        } else {
-            raw_inner
-        }
-    } else {
-        apply_vertical_padding(raw_inner)
-    };
 
     let show_status_bar = buf.confirm_exit || buf.status_message.is_some();
     let has_top_bar = show_top_bar && inner.height >= 3;
@@ -335,18 +317,7 @@ pub(super) fn render_edit(frame: &mut Frame, state: &mut AppState) {
         } else {
             (String::new(), theme::MUTED)
         };
-        let pad = (bar_area.width as usize).saturating_sub(msg.width());
-        let line = Line::from(vec![
-            Span::styled(
-                msg,
-                Style::new()
-                    .bg(Color::Indexed(236))
-                    .fg(fg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ".repeat(pad), Style::new().bg(Color::Indexed(236))),
-        ]);
-        frame.render_widget(Paragraph::new(line), bar_area);
+        render_status_bar(frame, bar_area, msg, fg);
     }
 
     if !show_top_bar && !buf.confirm_exit && visible_rows > 0 && visible_cols > 0 {

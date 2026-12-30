@@ -4,7 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 // Refined 256-color palette (works consistently across terminals, tmux, and Windows Terminal)
-pub const ACCENT: Color = Color::Indexed(117); // Soft sky cyan
+pub const ACCENT: Color = Color::Indexed(74); // Bluish teal
 pub const ACCENT_DIM: Color = Color::Indexed(67); // Muted slate blue
 pub const DIR: Color = Color::Indexed(111); // Soft periwinkle
 pub const SYMLINK: Color = Color::Indexed(80); // Teal
@@ -16,7 +16,7 @@ pub const UNTRACKED: Color = Color::Indexed(183); // Soft lavender
 pub const ERROR: Color = Color::Indexed(210); // Soft coral red
 pub const DIFF_ADD: Color = Color::Indexed(114); // Soft green
 pub const DIFF_DEL: Color = Color::Indexed(210); // Soft coral red
-pub const DIFF_HUNK: Color = Color::Indexed(117); // Soft sky cyan
+pub const DIFF_HUNK: Color = Color::Indexed(74); // Bluish teal
 pub const MATCH_BG: Color = Color::Indexed(221); // Warm amber highlight
 pub const MATCH_ACTIVE_BG: Color = Color::Indexed(214); // Deeper gold for active match
 pub const MATCH_FG: Color = Color::Indexed(234); // Near-black text on highlights
@@ -27,8 +27,10 @@ pub const SUBTLE: Color = Color::Indexed(248); // Light gray
 pub const TEXT: Color = Color::Indexed(252); // Soft white
 pub const SELECT_BG: Color = Color::Indexed(237); // Dark slate selection bar
 pub const SELECT_FG: Color = Color::Indexed(255); // Crisp white on selection bar
-pub const HEADER_BADGE_BG: Color = Color::Indexed(238); // Pill background
+pub const STATUS_BG: Color = Color::Indexed(236); // Status / action bar
+pub const SCROLL_TRACK_FG: Color = Color::Indexed(238); // Scrollbar track
 pub const KEY_FG: Color = Color::Indexed(253); // Crisp keycap label
+pub const PREVIEW_TITLE: Color = Color::Indexed(75); // Bright blue focused file heading
 
 // Shared glyph constants (pure Unicode, no Nerd Font required)
 pub const SELECT_BAR: &str = "▌";
@@ -77,32 +79,31 @@ pub fn select_muted_style() -> Style {
 }
 
 pub fn branch_style() -> Style {
-    Style::new()
-        .fg(BRANCH)
-        .bg(HEADER_BADGE_BG)
-        .add_modifier(Modifier::BOLD)
+    Style::new().fg(MUTED)
+}
+
+pub fn mode_style() -> Style {
+    Style::new().fg(MUTED)
 }
 
 pub fn mode_badge_style(color: Color) -> Style {
-    Style::new()
-        .fg(MATCH_FG)
-        .bg(color)
-        .add_modifier(Modifier::BOLD)
+    Style::new().fg(color).add_modifier(Modifier::BOLD)
 }
 
 pub fn toggle_style(active: bool) -> Style {
     if active {
-        Style::new()
-            .fg(MATCH_FG)
-            .bg(BRANCH)
-            .add_modifier(Modifier::BOLD)
+        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
     } else {
-        Style::new().fg(MUTED).bg(HEADER_BADGE_BG)
+        Style::new().fg(MUTED)
     }
 }
 
 pub fn key_style() -> Style {
     Style::new().fg(KEY_FG).add_modifier(Modifier::BOLD)
+}
+
+pub fn status_bar_style(fg: Color) -> Style {
+    Style::new().bg(STATUS_BG).fg(fg)
 }
 
 pub fn key_desc_style() -> Style {

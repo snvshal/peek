@@ -283,7 +283,15 @@ pub fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, dir: &Path) ->
                 }
             }
             Action::GoToLine => {
-                if state.mode == Mode::View && !state.view_is_binary && !state.view_loading {
+                let combined_diff = state
+                    .view_file_status
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with("(All)"));
+                if state.mode == Mode::View
+                    && !state.view_is_binary
+                    && !state.view_loading
+                    && !combined_diff
+                {
                     state.goto_line_active = true;
                     state.goto_line_query.clear();
                     state.goto_line_cursor = 0;
@@ -1297,7 +1305,8 @@ fn exit_view_mode(
     }
 }
 
-/// Parse `line`, `line:col`, or `:col` into 0-based indices, clamping `0` to `1` (index `0`).
+/// Parse `line`, `line:col`, or `:col` into 0-based indices.
+/// Line and column numbers start at 1. `0` is rejected.
 /// A `None` line means keep the current line (for `:col`).
 fn parse_goto_target(input: &str) -> Option<(Option<usize>, Option<usize>)> {
     let trimmed = input.trim();
@@ -1310,14 +1319,20 @@ fn parse_goto_target(input: &str) -> Option<(Option<usize>, Option<usize>)> {
         None
     } else {
         let line_num = line_str.parse::<usize>().ok()?;
-        Some(line_num.max(1) - 1)
+        if line_num == 0 {
+            return None;
+        }
+        Some(line_num - 1)
     };
 
     let col_idx = match parts.next() {
         None | Some("") => None,
         Some(col_str) => {
             let col_num = col_str.parse::<usize>().ok()?;
-            Some(col_num.max(1) - 1)
+            if col_num == 0 {
+                return None;
+            }
+            Some(col_num - 1)
         }
     };
 
@@ -1486,12 +1501,12 @@ mod tests {
     fn parse_goto_line_and_col() {
         assert_eq!(parse_goto_target("42"), Some((Some(41), None)));
         assert_eq!(parse_goto_target("100:35"), Some((Some(99), Some(34))));
-        assert_eq!(parse_goto_target("0"), Some((Some(0), None)));
-        assert_eq!(parse_goto_target("10:0"), Some((Some(9), Some(0))));
-        assert_eq!(parse_goto_target("0:0"), Some((Some(0), Some(0))));
+        assert_eq!(parse_goto_target("0"), None);
+        assert_eq!(parse_goto_target("10:0"), None);
+        assert_eq!(parse_goto_target("0:0"), None);
         assert_eq!(parse_goto_target("12:"), Some((Some(11), None)));
         assert_eq!(parse_goto_target(":5"), Some((None, Some(4))));
-        assert_eq!(parse_goto_target(":0"), Some((None, Some(0))));
+        assert_eq!(parse_goto_target(":0"), None);
         assert_eq!(parse_goto_target(":"), None);
         assert_eq!(parse_goto_target(""), None);
         assert_eq!(parse_goto_target("1:2:3"), None);
