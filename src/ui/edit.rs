@@ -53,19 +53,20 @@ pub(super) fn render_edit(frame: &mut Frame, state: &mut AppState) {
 
     let eol_label = buf.line_ending.label();
     let pos_label = format!("Ln {}:{}", buf.cursor_line + 1, buf.cursor_col + 1);
+    let base_right_w = 1 + "edit".width() + 3 + eol_label.width() + 3 + pos_label.width() + 1;
     let mut right_spans: Vec<Span> = vec![Span::raw(" ")];
-    let mut right_width = 1usize;
+    let mut right_width = base_right_w;
 
-    if let Some(branch) = state.git_branch.as_ref()
-        && area.width as usize > 48
-    {
+    if let Some(branch) = state.git_branch.as_ref() {
         let label = theme::truncate_right(branch, 14);
-        right_width += label.width() + 3;
-        right_spans.push(Span::styled(label, theme::branch_style()));
-        right_spans.push(Span::styled(" · ", theme::muted_style()));
+        let branch_w = label.width() + 3;
+        if area.width as usize > base_right_w + branch_w + 20 {
+            right_width += branch_w;
+            right_spans.push(Span::styled(label, theme::branch_style()));
+            right_spans.push(Span::styled(" · ", theme::muted_style()));
+        }
     }
 
-    right_width += "edit".width() + 3 + eol_label.width() + 3 + pos_label.width() + 1;
     right_spans.push(meta_span("edit", theme::mode_style()));
     right_spans.push(Span::styled(" · ", theme::muted_style()));
     right_spans.push(Span::styled(eol_label, theme::muted_style()));
